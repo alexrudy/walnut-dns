@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
+members = ["api",
     "net",
     "proto"
 ]
@@ -21,12 +21,14 @@ keywords = ["dns", "server", "async"]
 [workspace.dependencies]
 async-trait = "0.1"
 aws-lc-rs = { version = "1.12.3", default-features = false, features = ["prebuilt-nasm"] }
+axum = "0.8"
 bb8 = "0.8"
 bitflags = "2.4.1"
 bytes = "1"
 camino = "1"
 chateau = "0.5.2"
 clap = "4"
+config = { version = "0.15.19", features = ["toml", "json"] }
 data-encoding = { version = "2.11.1", default-features = false }
 enum-as-inner = "*"
 future-eyeballs = "0.1"

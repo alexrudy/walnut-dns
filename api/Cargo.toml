@@ -1,0 +1,26 @@
+[package]
+name = "walnut-api"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+authors.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+[dependencies]
+axum.workspace = true
+clap = { workspace = true, features = ["derive"] }
+config.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+walnut-dns = { path = "../net", features = ["pool"] }
+walnut-proto = { path = "../proto", features = ["serde"] }
