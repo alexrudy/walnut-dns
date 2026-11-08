@@ -1,3 +1,5 @@
+//! DNS Protocol Errors
+
 use std::{borrow::Cow, num::ParseIntError};
 
 use thiserror::Error;

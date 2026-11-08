@@ -594,6 +594,7 @@ impl PartialOrd for Record<RData> {
     }
 }
 
+/// A reference to a [`Record`] and its [`RData`].
 pub struct RecordRef<'r, R> {
     record: &'r Record,
     rdata: &'r R,

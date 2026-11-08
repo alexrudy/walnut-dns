@@ -86,7 +86,7 @@ pub struct QueryMetadata {
     ///   response that involves data obtained via recursion.
     /// ```
     pub authentic_data: bool,
-    /// See [`Metadata::authentic_data`] for more information on the CD bit.
+    /// See [`walnut_proto::op::Metadata::authentic_data`] for more information on the CD bit.
     pub checking_disabled: bool,
     /// ```text
     /// RCODE           Response code - this 4 bit field is set as part of
