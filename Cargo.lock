@@ -1938,6 +1938,7 @@ dependencies = [
  "rusqlite",
  "rustls-pki-types",
  "serde",
+ "serde_json",
  "thiserror",
  "tinyvec",
  "tracing",

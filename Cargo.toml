@@ -51,6 +51,7 @@ rustls = { version = "0.23.23", default-features = false, features = ["logging",
 rustls-pki-types = "1.15"
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tinyvec = { version = "1", features = ["alloc", "serde"] }
 tokio = "1"

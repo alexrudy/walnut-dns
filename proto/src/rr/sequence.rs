@@ -23,6 +23,11 @@ impl SerialNumber {
     pub fn get(&self) -> u32 {
         self.0
     }
+
+    /// Increment this serial number by 1, wrapping around if necessary
+    pub fn increment(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
 }
 
 impl From<u32> for SerialNumber {

@@ -1,0 +1,30 @@
+{
+  "id": "fdab5bb9-e421-4dd6-8ca5-d97dabcb87ce",
+  "status": "Active",
+  "zone_type": "Primary",
+  "name": "test.example.com.",
+  "origin": "test.example.com.",
+  "allow_axfr": false,
+  "dns_class": "IN",
+  "records": [
+    {
+      "name": "test.example.com.",
+      "dns_class": "IN",
+      "ttl": 3600,
+      "type": "SOA",
+      "data": {
+        "mname": "test.example.com.",
+        "rname": "admin.example.com.",
+        "serial": 1,
+        "refresh": 3600,
+        "retry": 1800,
+        "expire": 604800,
+        "minimum": 86400
+      },
+      "mdns_cache_flush": false,
+      "proof": "Indeterminate",
+      "expires": null,
+      "sections": 0
+    }
+  ]
+}

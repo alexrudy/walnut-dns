@@ -1,5 +1,6 @@
 use rusqlite::named_params;
 use walnut_proto::rr::Name;
+use walnut_proto::rr::zone::ZoneStatus;
 
 use crate::database::record::RecordPersistence;
 use crate::{ZoneInfo as _, database::FromRow as _};
@@ -7,28 +8,52 @@ use walnut_proto::rr::{SqlName, Zone, ZoneID};
 
 use super::QueryBuilder;
 
+/// Persistence layer for zones
 #[derive(Debug, Clone)]
-pub(crate) struct ZonePersistence<'c> {
+pub struct ZonePersistence<'c> {
     connection: &'c rusqlite::Connection,
+    active: bool,
 }
 
 impl<'c> ZonePersistence<'c> {
-    pub(crate) fn new(connection: &'c rusqlite::Connection) -> Self {
-        Self { connection }
+    /// Create a new ZonePersistence instance
+    pub fn new(connection: &'c rusqlite::Connection) -> Self {
+        Self {
+            connection,
+            active: false,
+        }
     }
 
-    const TABLE: QueryBuilder<5> = QueryBuilder {
+    pub fn active(connection: &'c rusqlite::Connection) -> Self {
+        Self {
+            connection,
+            active: true,
+        }
+    }
+
+    const TABLE: QueryBuilder<6> = QueryBuilder {
         table: "zone",
-        columns: ["id", "name", "zone_type", "allow_axfr", "dns_class"],
+        columns: [
+            "id",
+            "status",
+            "name",
+            "zone_type",
+            "allow_axfr",
+            "dns_class",
+        ],
         primary: "id",
     };
 
     /// Get a single zone by ID
     #[tracing::instrument(skip_all, fields(zone=%id), level = "trace")]
-    pub(crate) fn get(&self, id: ZoneID) -> rusqlite::Result<Zone> {
-        let mut stmt = self
-            .connection
-            .prepare(&Self::TABLE.select("WHERE id = :zone_id"))?;
+    pub fn get(&self, id: ZoneID) -> rusqlite::Result<Zone> {
+        let mut stmt = if self.active {
+            self.connection
+                .prepare(&Self::TABLE.select("WHERE id = :zone_id AND status = :status"))?
+        } else {
+            self.connection
+                .prepare(&Self::TABLE.select("WHERE id = :zone_id"))?
+        };
         let mut zone = stmt.query_one(named_params! { ":zone_id": id }, Zone::from_row)?;
 
         let rx = RecordPersistence::new(self.connection);
@@ -39,17 +64,22 @@ impl<'c> ZonePersistence<'c> {
 
     /// Find zones based on zone name
     #[tracing::instrument(skip_all, fields(zone=%name), level = "debug")]
-    pub(crate) fn find(&self, name: &Name) -> rusqlite::Result<Option<Vec<Zone>>> {
-        let mut stmt = self
-            .connection
-            .prepare(&Self::TABLE.select("WHERE lower(name) = lower(:name)"))?;
+    pub fn find(&self, name: &Name) -> rusqlite::Result<Option<Vec<Zone>>> {
+        let mut stmt = if self.active {
+            self.connection.prepare(
+                &Self::TABLE.select("WHERE lower(name) = lower(:name) AND status != :status"),
+            )?
+        } else {
+            self.connection
+                .prepare(&Self::TABLE.select("WHERE lower(name) = lower(:name)"))?
+        };
 
         let mut name = name.clone();
         loop {
             tracing::debug!(%name, "searching for zone with name={}", name);
             let mut zones = stmt
                 .query_map(
-                    named_params! { ":name": SqlName::from(name.clone()) },
+                    named_params! { ":name": SqlName::from(name.clone()), ":status": ZoneStatus::Inactive },
                     Zone::from_row,
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -72,12 +102,12 @@ impl<'c> ZonePersistence<'c> {
     }
 
     #[tracing::instrument(skip_all, fields(zone=%zone.name()), level = "trace")]
-    pub(crate) fn upsert(&self, zone: &Zone) -> rusqlite::Result<usize> {
+    pub fn upsert(&self, zone: &Zone) -> rusqlite::Result<usize> {
         let guard = tracing::trace_span!("zone").entered();
 
         let mut stmt = self.connection.prepare(&Self::TABLE.upsert())?;
         tracing::trace!("preparing statement for insert with name={}", zone.name());
-        let n = stmt.execute(named_params! { ":id": zone.id(), ":name": SqlName::from(zone.name().clone()), ":zone_type": zone.zone_type(), ":allow_axfr": zone.allow_axfr(), ":dns_class": u16::from(zone.dns_class()) })?;
+        let n = stmt.execute(named_params! { ":id": zone.id(), ":name": SqlName::from(zone.name().clone()), ":zone_type": zone.zone_type(), ":allow_axfr": zone.allow_axfr(), ":dns_class": u16::from(zone.dns_class()), ":status": zone.status() })?;
         if n > 0 {
             tracing::trace!("affected {} rows", n);
         } else {
@@ -93,16 +123,18 @@ impl<'c> ZonePersistence<'c> {
         Ok(n)
     }
 
+    /// Delete a zone by ID
     #[tracing::instrument(skip_all, fields(zone=%id), level = "trace")]
-    pub(crate) fn delete(&self, id: ZoneID) -> rusqlite::Result<usize> {
+    pub fn delete(&self, id: ZoneID) -> rusqlite::Result<usize> {
         // CASCADE will handle deleting the associated records.
         let mut stmt = self.connection.prepare(&Self::TABLE.delete())?;
         let n = stmt.execute(named_params! { ":id": id })?;
         Ok(n)
     }
 
+    /// Clear all records for a zone by name
     #[tracing::instrument(skip_all, fields(zone=%name), level = "trace")]
-    pub(crate) fn clear(&self, name: &Name) -> rusqlite::Result<usize> {
+    pub fn clear(&self, name: &Name) -> rusqlite::Result<usize> {
         // CASCADE will handle deleting the associated records.
         let mut stmt = self.connection.prepare(&format!(
             "DELETE FROM {} WHERE lower(name) = lower(:name)",
@@ -112,18 +144,42 @@ impl<'c> ZonePersistence<'c> {
         Ok(n)
     }
 
+    /// List all zones under a given root name
     #[tracing::instrument(skip_all, level = "trace")]
-    pub(crate) fn list(&self, root: &Name) -> rusqlite::Result<Vec<Name>> {
-        let mut stmt = self.connection.prepare(&format!(
-            "SELECT DISTINCT name FROM {table} WHERE lower(name) LIKE :name",
+    pub fn list(&self, root: &Name) -> rusqlite::Result<Vec<Name>> {
+        let mut stmt = if self.active {
+            self.connection.prepare(&format!(
+            "SELECT DISTINCT name FROM {table} WHERE lower(name) LIKE :name AND status != :status",
             table = Self::TABLE.table
-        ))?;
+        ))?
+        } else {
+            self.connection.prepare(&format!(
+                "SELECT DISTINCT name FROM {table} WHERE lower(name) LIKE :name",
+                table = Self::TABLE.table
+            ))?
+        };
 
         let name = format!("%{root}");
         tracing::trace!("Listing records for root: {}", name);
 
         let names = stmt
-            .query_map(named_params! {":name": name}, |row| {
+            .query_map(
+                named_params! {":name": name, ":status": ZoneStatus::Inactive },
+                |row| Ok(row.get::<_, SqlName>("name")?.into()),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names)
+    }
+
+    /// Returns all zone names in the database
+    #[tracing::instrument(skip_all, level = "trace")]
+    pub fn all(&self) -> rusqlite::Result<Vec<Name>> {
+        let mut stmt = self
+            .connection
+            .prepare(&format!("SELECT DISTINCT name FROM {}", Self::TABLE.table))?;
+
+        let names = stmt
+            .query_map(named_params! {}, |row| {
                 Ok(row.get::<_, SqlName>("name")?.into())
             })?
             .collect::<Result<Vec<_>, _>>()?;

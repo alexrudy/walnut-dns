@@ -10,6 +10,7 @@ use super::{SerialNumber, record::Record, ttl::TimeToLive};
 /// The entire record set has a common TTL, and tracks the SOA Serial Number when
 /// it was last updated.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct RecordSet {
     name: Name,
     record_type: RecordType,

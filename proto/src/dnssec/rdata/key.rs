@@ -18,7 +18,7 @@ use super::DNSSECRData;
 use crate::{
     dnssec::{Algorithm, PublicKey, Verifier, crypto::decode_public_key},
     error::ProtocolError,
-    rr::{RecordData, RecordDataDecodable, RecordType, record_data::RData},
+    rr::{RData, RecordData, RecordDataDecodable, RecordType},
     serialize::binary::{
         BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError, Restrict, RestrictedMath,
     },

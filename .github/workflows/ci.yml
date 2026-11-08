@@ -22,6 +22,7 @@ jobs:
         features:
           - ""
           - pool
+          - walnut-proto/serde
     steps:
       - uses: actions/checkout@v4
 

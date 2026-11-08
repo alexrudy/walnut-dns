@@ -68,9 +68,13 @@ impl fmt::Display for SectionFlags {
 pub struct Record<R: RecordData = RData> {
     #[cfg_attr(feature = "serde", serde(skip, default))]
     id: RecordID,
+
+    #[cfg_attr(feature = "serde", serde(rename = "name"))]
     pub name_labels: Name,
     pub dns_class: DNSClass,
     pub ttl: TimeToLive,
+
+    #[cfg_attr(feature = "serde", serde(flatten))]
     pub rdata: R,
     pub mdns_cache_flush: bool,
 

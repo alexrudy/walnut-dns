@@ -15,7 +15,7 @@ use thiserror::Error;
 use walnut_proto::{
     ProtocolError,
     op::{Message, Query, ResponseCode},
-    rr::{DNSClass, Name, RData, RecordType, record::SectionFlags},
+    rr::{DNSClass, Name, RData, RecordType, SectionFlags},
     serialize::binary::DecodeError,
 };
 
@@ -632,7 +632,7 @@ impl TryFrom<DnsResponse> for QueryLookup {
 ///
 /// Contains the basic information about a cached query without the full record data.
 /// Used as an intermediate type when retrieving entries from the database.
-pub(crate) struct EntryMeta {
+pub struct EntryMeta {
     id: QueryID,
     query: Query,
     metadata: QueryMetadata,
@@ -641,7 +641,7 @@ pub(crate) struct EntryMeta {
 
 impl EntryMeta {
     /// Returns the unique identifier for this query.
-    pub(crate) fn id(&self) -> QueryID {
+    pub fn id(&self) -> QueryID {
         self.id
     }
 
@@ -654,7 +654,7 @@ impl EntryMeta {
     /// # Returns
     ///
     /// A unified `Lookup` that can represent any response type.
-    pub(crate) fn into_lookup(self, records: Vec<Record>) -> QueryLookup {
+    pub fn into_lookup(self, records: Vec<Record>) -> QueryLookup {
         let mut authorities = Vec::new();
         let mut additionals = Vec::new();
         let mut answers = Vec::new();

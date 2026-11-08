@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     dnssec::Nsec3HashAlgorithm,
     error::ProtocolError,
-    rr::{RData, RecordData, RecordDataDecodable, RecordType, RecordTypeSet, domain::Label},
+    rr::{Label, RData, RecordData, RecordDataDecodable, RecordType, RecordTypeSet},
     serialize::binary::*,
 };
 

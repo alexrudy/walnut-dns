@@ -1,15 +1,15 @@
 //! Resource Record Definitions for DNS
 
-pub mod dns_class;
+mod dns_class;
 pub mod domain;
 mod id;
 pub mod rdata;
-pub mod record;
-pub mod record_data;
-pub mod record_type;
-pub mod record_type_set;
-pub mod rr_key;
-pub mod rr_set;
+mod record;
+mod record_data;
+mod record_type;
+mod record_type_set;
+mod rr_key;
+mod rr_set;
 mod sequence;
 mod sql;
 pub mod tsig;
@@ -28,7 +28,7 @@ use crate::serialize::binary::Restrict;
 pub use self::dns_class::DNSClass;
 pub use self::domain::{IntoName, Label, Name};
 pub use self::id::{QueryID, RecordID, ZoneID};
-pub use self::record::{Record, RecordRef};
+pub use self::record::{Record, RecordRef, SectionFlags};
 pub use self::record_data::RData;
 pub use self::record_type::RecordType;
 pub use self::record_type_set::RecordTypeSet;

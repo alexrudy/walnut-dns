@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rusqlite::named_params;
-use walnut_proto::rr::record::SectionFlags;
+use walnut_proto::rr::SectionFlags;
 use walnut_proto::rr::{DNSClass, Name, RecordType, RrKey};
 use walnut_proto::serialize::binary::BinEncodable;
 
@@ -13,13 +13,15 @@ use walnut_proto::rr::{Record, SerialNumber, SqlName, Zone, ZoneID};
 
 use super::QueryBuilder;
 
+/// Manages the persistence of DNS records in the database.
 #[derive(Debug, Clone)]
-pub(crate) struct RecordPersistence<'c> {
+pub struct RecordPersistence<'c> {
     connection: &'c rusqlite::Connection,
 }
 
 impl<'c> RecordPersistence<'c> {
-    pub(crate) fn new(connection: &'c rusqlite::Connection) -> Self {
+    /// Creates a new `RecordPersistence` instance with the given database connection.
+    pub fn new(connection: &'c rusqlite::Connection) -> Self {
         Self { connection }
     }
 
@@ -44,7 +46,7 @@ impl<'c> RecordPersistence<'c> {
 
     /// Populate a series of zones with records
     #[tracing::instrument("populate_many", skip_all, level = "trace")]
-    pub(crate) fn populate_zones(&self, origin: &Name, zones: &mut [Zone]) -> rusqlite::Result<()> {
+    pub fn populate_zones(&self, origin: &Name, zones: &mut [Zone]) -> rusqlite::Result<()> {
         tracing::trace!("Joined load for {} zones", zones.len());
         // Records form a log that may contain RFC 2136 deletion markers, so they must be replayed
         // in the order they were written: ascending SOA serial, then insertion order (rowid).
@@ -85,7 +87,7 @@ impl<'c> RecordPersistence<'c> {
 
     /// Populate a single zone with records
     #[tracing::instrument("populate", skip_all, level = "trace")]
-    pub(crate) fn populate_zone(&self, zone: &mut Zone) -> rusqlite::Result<()> {
+    pub fn populate_zone(&self, zone: &mut Zone) -> rusqlite::Result<()> {
         // See `populate_zones`: replay records in log order so deletion markers apply correctly.
         let mut stmt = self.connection.prepare(
             &Self::TABLE.select("WHERE zone_id = :zone_id ORDER BY soa_serial ASC, rowid ASC"),
@@ -109,7 +111,7 @@ impl<'c> RecordPersistence<'c> {
 
     /// Populate a single zone with records
     #[tracing::instrument("populate", skip_all, level = "trace")]
-    pub(crate) fn populate_lookup(&self, params: EntryMeta) -> rusqlite::Result<QueryLookup> {
+    pub fn populate_lookup(&self, params: EntryMeta) -> rusqlite::Result<QueryLookup> {
         let mut stmt = self
             .connection
             .prepare(&Self::TABLE.select("WHERE query_id = :query_id"))?;
@@ -122,7 +124,7 @@ impl<'c> RecordPersistence<'c> {
 
     /// Delete every persisted record belonging to a zone.
     #[tracing::instrument("delete_zone_records", skip_all, level = "trace")]
-    pub(crate) fn delete_records_for_zone(&self, zone: &Zone) -> rusqlite::Result<()> {
+    pub fn delete_records_for_zone(&self, zone: &Zone) -> rusqlite::Result<()> {
         let query = format!(
             "DELETE FROM {table} WHERE zone_id = :zone_id",
             table = Self::TABLE.table
@@ -146,15 +148,16 @@ impl<'c> RecordPersistence<'c> {
     /// can contain those markers. Loading such a log is handled by replaying the entries rather than
     /// inserting them verbatim (see `populate_zones`/`populate_zone`).
     #[tracing::instrument("upsert", skip_all, level = "trace")]
-    pub(crate) fn upsert_records(&self, zone: &Zone) -> rusqlite::Result<()> {
+    pub fn upsert_records(&self, zone: &Zone) -> rusqlite::Result<()> {
         self.delete_records_for_zone(zone)?;
         self.insert_records_for_zone(zone, zone.records())?;
 
         Ok(())
     }
 
+    /// Insert records for a query into the database
     #[tracing::instrument("insert", skip_all, level = "trace")]
-    pub(crate) fn insert_records_for_query<'q>(
+    pub fn insert_records_for_query<'q>(
         &self,
         id: QueryID,
         records: impl Iterator<Item = &'q Record>,
@@ -186,8 +189,9 @@ impl<'c> RecordPersistence<'c> {
         Ok(())
     }
 
+    /// Insert records for a zone into the database
     #[tracing::instrument("insert", skip_all, level = "trace")]
-    pub(crate) fn insert_records_for_zone<'z>(
+    pub fn insert_records_for_zone<'z>(
         &self,
         zone: &'z Zone,
         records: impl Iterator<Item = &'z Record>,

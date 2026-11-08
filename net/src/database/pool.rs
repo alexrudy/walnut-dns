@@ -23,10 +23,7 @@ pub(crate) type Pool = bb8::Pool<RusqliteConnectionManager>;
 /// # Errors
 ///
 /// Returns an error if the pool cannot be created
-pub(crate) async fn pool(
-    path: impl AsRef<Path>,
-    timeout: Duration,
-) -> Result<Pool, rusqlite::Error> {
+pub async fn new(path: impl AsRef<Path>, timeout: Duration) -> Result<Pool, rusqlite::Error> {
     let mut manager = RusqliteConnectionManager::new(path);
     manager.set_timeout(timeout);
     bb8::Pool::builder()

@@ -1,4 +1,5 @@
 use walnut_dns::ZoneInfo as _;
+use walnut_dns::catalog::CatalogManager;
 use walnut_dns::catalog::CatalogStore;
 use walnut_dns::database::SqliteStore;
 use walnut_proto::rr::rdata;
@@ -164,7 +165,7 @@ async fn get_insert_delete() {
     assert_eq!(zones.len(), 2);
 
     let zone_id = zones[0].id();
-    let zone = catalog.get(zone_id).await.unwrap();
+    let zone = catalog.get(zone_id).await.unwrap().unwrap();
 
     catalog.delete(zone_id).await.unwrap();
 

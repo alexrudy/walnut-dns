@@ -1,7 +1,7 @@
 use rusqlite::named_params;
 use tracing::trace;
 use walnut_proto::op::Query;
-use walnut_proto::rr::record::SectionFlags;
+use walnut_proto::rr::SectionFlags;
 
 use crate::database::record::RecordPersistence;
 use crate::lookup::{CacheTimestamp, EntryMeta, QueryLookup};

@@ -19,7 +19,7 @@ use crate::{
         crypto::{Digest, decode_public_key},
     },
     error::ProtocolError,
-    rr::{Name, RecordData, RecordDataDecodable, RecordType, record_data::RData},
+    rr::{Name, RData, RecordData, RecordDataDecodable, RecordType},
     serialize::{
         binary::{
             BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError, NameEncoding,
