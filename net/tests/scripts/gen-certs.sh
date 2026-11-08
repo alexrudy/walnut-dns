@@ -1,13 +1,13 @@
 #!/bin/bash
 
-set -euxo pipefail
+set -euo pipefail
 
 OPENSSL=openssl
 
 
-hickory_dns_dir=$(git rev-parse --show-toplevel)
+toplevel=$(git rev-parse --show-toplevel)
 
-pushd $hickory_dns_dir/tests/test-data
+pushd "$toplevel/net/tests/test-data"
 
 for i in ca.key ca.pem cert.key cert.csr cert.pem cert.p12 ; do
     [ -f $i ] && echo "$i exists" && exit 1;
@@ -20,6 +20,7 @@ cat <<-EOF > /tmp/ca.conf
 prompt = no
 req_extensions = req_ext
 distinguished_name = dn
+x509_extensions = v3_ca
 
 [dn]
 C = US
@@ -28,8 +29,14 @@ L = San Francisco
 O = Hickory DNS
 CN = root.example.com
 
+[v3_ca]
+keyUsage=critical,keyCertSign
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid:always,issuer:always
+basicConstraints=critical,CA:TRUE,pathlen:1
+extendedKeyUsage=serverAuth
+
 [req_ext]
-basicConstraints = critical,CA:TRUE
 subjectAltName = @alt_names
 
 [alt_names]
