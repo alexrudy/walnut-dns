@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{net::Ipv4Addr, path::PathBuf};
 
 use config::ConfigError;
 use serde::Deserialize;
@@ -46,7 +46,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".to_string(),
+            host: Ipv4Addr::LOCALHOST.to_string(),
             port: 8080,
         }
     }

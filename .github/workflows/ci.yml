@@ -88,6 +88,13 @@ jobs:
         with:
           toolchain: ${{ needs.versions.outputs.stable }}
           components: clippy
+      # `--all-features` enables walnut-api's `admin`, which embeds this build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build admin interface
+        run: npm --prefix admin ci && npm --prefix admin run build
+
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
@@ -100,6 +107,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.versions.outputs.stable }}
+
+      # `--all-features` enables walnut-api's `admin`, which embeds this build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build admin interface
+        run: npm --prefix admin ci && npm --prefix admin run build
 
       - name: Check documentation
         run: cargo doc --no-deps --all-features
@@ -132,6 +146,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95"
+
+      # `--all-features` enables walnut-api's `admin`, which embeds this build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build admin interface
+        run: npm --prefix admin ci && npm --prefix admin run build
 
       - name: Check MSRV
         run: cargo check --all-features

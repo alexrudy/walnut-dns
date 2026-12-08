@@ -248,16 +248,13 @@ async fn delete_rrset(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// List every zone (id, name, status, ...) without its records.
 async fn list_all_zones(
     State(manager): State<ConnectionManager>,
 ) -> Result<impl IntoResponse, Response<Body>> {
-    connected(manager, move |conn| {
-        let zx = ZonePersistence::new(&conn);
-        let zones = zx.all()?;
-        Ok(zones)
-    })
-    .await
-    .map(Json)
+    connected(manager, move |conn| ZonePersistence::new(&conn).summaries())
+        .await
+        .map(Json)
 }
 
 async fn list_zones(
