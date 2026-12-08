@@ -5,6 +5,8 @@ use std::time::Duration;
 use axum::{response::IntoResponse, routing::get};
 use walnut_dns::database::ConnectionManager;
 
+#[cfg(feature = "admin")]
+mod admin;
 pub mod config;
 mod zone;
 
@@ -20,6 +22,9 @@ pub async fn serve(config: config::Config) -> Result<(), Box<dyn std::error::Err
         "/api/zone/",
         zone::router().with_state(ConnectionManager::from(pool)),
     );
+
+    #[cfg(feature = "admin")]
+    let router = router.fallback(admin::serve_asset);
 
     let address = format!("{}:{}", config.server.host, config.server.port);
     tracing::info!("Listening on {}", address);
