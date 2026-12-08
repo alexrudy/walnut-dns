@@ -245,7 +245,7 @@ mod tests {
         let mut lookup = QueryLookup::new(
             QueryID::new(),
             query.clone(),
-            vec![record.into()],
+            vec![record],
             walnut_proto::op::ResponseCode::NoError,
             CacheTimestamp::from(now + chrono::Duration::seconds(300)),
         );

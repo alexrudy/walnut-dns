@@ -231,10 +231,11 @@ impl SVCB {
 
             // get the value, and remove any quotes
             let mut value = key_value.next();
-            if let Some(value) = value.as_mut() {
-                if value.starts_with('"') && value.ends_with('"') {
-                    *value = &value[1..value.len() - 1];
-                }
+            if let Some(value) = value.as_mut()
+                && value.starts_with('"')
+                && value.ends_with('"')
+            {
+                *value = &value[1..value.len() - 1];
             }
             svc_params.push(into_svc_param(key, value)?);
         }
@@ -1390,10 +1391,10 @@ impl BinEncodable for SVCB {
 
         let mut last_key: Option<SvcParamKey> = None;
         for (key, param) in self.svc_params.iter() {
-            if let Some(last_key) = last_key {
-                if key <= &last_key {
-                    return Err(ProtocolError::from("SvcParams out of order"));
-                }
+            if let Some(last_key) = last_key
+                && key <= &last_key
+            {
+                return Err(ProtocolError::from("SvcParams out of order"));
             }
 
             key.emit(&mut encoder)?;
@@ -1455,10 +1456,10 @@ impl RecordDataDecodable<'_> for SVCB {
             //      by the RDATA and DNS message sizes).
             let value = SvcParamValue::read(key, decoder)?;
 
-            if let Some(last_key) = svc_params.last().map(|(key, _)| key) {
-                if last_key >= &key {
-                    return Err(DecodeError::SvcParamsOutOfOrder);
-                }
+            if let Some(last_key) = svc_params.last().map(|(key, _)| key)
+                && last_key >= &key
+            {
+                return Err(DecodeError::SvcParamsOutOfOrder);
             }
 
             svc_params.push((key, value));
@@ -1781,6 +1782,7 @@ mod tests {
         }
 
         #[derive(Debug)]
+        #[allow(clippy::upper_case_acronyms)]
         enum RecordType {
             SVCB,
             HTTPS,

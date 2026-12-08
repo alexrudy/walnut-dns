@@ -579,7 +579,7 @@ where
             .map(|za| za as _)
             .collect::<Vec<&(dyn Search + 'static)>>();
 
-        Ok(lookup(&refs, query).await?)
+        lookup(&refs, query).await
     }
 }
 

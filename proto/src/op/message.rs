@@ -985,7 +985,7 @@ mod tests {
         assert!(signature.is_some());
     }
 
-    #[cfg(all(feature = "__dnssec"))]
+    #[cfg(feature = "__dnssec")]
     #[test]
     fn test_read_records_edns_tsig() {
         let records = vec![
@@ -1071,7 +1071,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "__dnssec"))]
+    #[cfg(feature = "__dnssec")]
     #[test]
     fn test_read_records_signed_multiple_edns() {
         let opt_record = Record::from_rdata(

@@ -76,11 +76,11 @@ where
 
         // the persistence act as a write-ahead log. The WAL will also be used for recovery of a zone
         //  subsequent to a failure of the server.
-        if let Some(journal) = self.journal.as_ref() {
-            if let Err(error) = journal.insert_records(self, records).await {
-                error!("could not persist update records: {}", error);
-                return Err(ResponseCode::ServFail);
-            }
+        if let Some(journal) = self.journal.as_ref()
+            && let Err(error) = journal.insert_records(self, records).await
+        {
+            error!("could not persist update records: {}", error);
+            return Err(ResponseCode::ServFail);
         }
 
         // 3.4.2.7 - Pseudocode For Update Section Processing
@@ -233,11 +233,11 @@ where
             }
         }
 
-        if let Some(journal) = self.journal.as_ref() {
-            if let Err(error) = journal.upsert_zone(self).await {
-                error!("could not persist updated zone: {}", error);
-                return Err(ResponseCode::ServFail);
-            }
+        if let Some(journal) = self.journal.as_ref()
+            && let Err(error) = journal.upsert_zone(self).await
+        {
+            error!("could not persist updated zone: {}", error);
+            return Err(ResponseCode::ServFail);
         }
 
         Ok(updated)

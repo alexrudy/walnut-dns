@@ -48,7 +48,7 @@ impl TryFrom<Message> for DnsQuery {
             .queries
             .into_iter()
             .next()
-            .ok_or_else(|| DecodeError::BadQueryCount(0))?;
+            .ok_or(DecodeError::BadQueryCount(0))?;
         let edns = message.edns;
         Ok(DnsQuery { query, edns })
     }

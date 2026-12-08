@@ -450,13 +450,13 @@ where
 }
 
 fn sanitize_address(address: &SocketAddr) -> Result<(), io::Error> {
-    if let IpAddr::V4(addr) = address.ip() {
-        if addr.is_broadcast() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "broadcast addresses are not supported",
-            ));
-        }
+    if let IpAddr::V4(addr) = address.ip()
+        && addr.is_broadcast()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "broadcast addresses are not supported",
+        ));
     }
 
     if address.ip().is_unspecified() {

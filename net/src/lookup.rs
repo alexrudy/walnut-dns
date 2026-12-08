@@ -188,15 +188,14 @@ impl<'q> Iterator for QueryLookupIter<'q> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(current) = &mut self.current {
-                if let Some(item) = current.next() {
-                    return Some(item);
-                }
+            if let Some(current) = &mut self.current
+                && let Some(item) = current.next()
+            {
+                return Some(item);
             }
-            if let Some(next) = self.queue.pop() {
+            {
+                let next = self.queue.pop()?;
                 self.current = Some(next);
-            } else {
-                return None;
             }
         }
     }
@@ -617,7 +616,7 @@ impl TryFrom<DnsResponse> for QueryLookup {
                 .queries
                 .into_iter()
                 .next()
-                .ok_or_else(|| DecodeError::BadQueryCount(0))?,
+                .ok_or(DecodeError::BadQueryCount(0))?,
             records: QueryLookupSections {
                 answers: message.answers,
                 authorities: message.authorities,
@@ -874,7 +873,7 @@ mod tests {
         let lookup = QueryLookup::new(
             id,
             query.clone(),
-            vec![record.into()],
+            vec![record],
             ResponseCode::NoError,
             valid_until,
         );

@@ -88,7 +88,7 @@ impl<'a> BinDecoder<'a> {
 
         Ok(Self {
             buffer: self.buffer,
-            remaining: &target,
+            remaining: target,
         })
     }
 

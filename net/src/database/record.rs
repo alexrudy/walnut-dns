@@ -241,10 +241,10 @@ fn replay_persisted_record(zone: &mut Zone, record: Record, serial: SerialNumber
         // Delete a single resource record from an RRset.
         DNSClass::NONE => {
             let key = record.rrkey();
-            if let Some(rrset) = zone.get_mut(&key) {
-                if let Err(error) = rrset.remove(&record, serial) {
-                    tracing::warn!("could not delete record while loading zone: {error}");
-                }
+            if let Some(rrset) = zone.get_mut(&key)
+                && let Err(error) = rrset.remove(&record, serial)
+            {
+                tracing::warn!("could not delete record while loading zone: {error}");
             }
         }
         // Delete an entire RRset, or every RRset at a name.

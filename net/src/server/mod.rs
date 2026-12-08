@@ -32,6 +32,12 @@ impl MessageMetadataLayer {
     }
 }
 
+impl Default for MessageMetadataLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<S> tower::layer::Layer<S> for MessageMetadataLayer {
     type Service = MessageMetadata<S>;
 
@@ -102,6 +108,12 @@ impl ValidateLookupLayer {
     }
 }
 
+impl Default for ValidateLookupLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<S> tower::Layer<S> for ValidateLookupLayer {
     type Service = ValidateLookup<S>;
 
@@ -165,6 +177,12 @@ pub struct ValidateRequestLayer {
 impl ValidateRequestLayer {
     pub fn new() -> Self {
         Self { _priv: () }
+    }
+}
+
+impl Default for ValidateRequestLayer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

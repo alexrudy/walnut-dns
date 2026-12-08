@@ -335,7 +335,7 @@ impl Zone {
         );
         debug!("zone: {:#?}", records);
 
-        let records = records.into_values().map(Into::into);
+        let records = records.into_values();
         let zone = Zone::from_rrsets(origin, records, zone_type);
         Ok(zone)
     }

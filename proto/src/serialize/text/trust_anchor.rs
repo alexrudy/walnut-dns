@@ -227,6 +227,7 @@ enum State {
     },
 }
 
+#[allow(clippy::upper_case_acronyms)]
 enum Token {
     Blank,
     CharData(String),

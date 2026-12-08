@@ -336,6 +336,7 @@ impl Iterator for CowChars<'_> {
 
 #[doc(hidden)]
 #[derive(Copy, Clone, PartialEq, Debug)]
+#[allow(clippy::upper_case_acronyms)]
 pub(crate) enum State {
     StartLine,
     RestOfLine,

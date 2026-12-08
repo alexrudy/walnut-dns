@@ -73,9 +73,8 @@ where
         let inner = self.inner.zones.lock();
         loop {
             trace!("Searching for zone {name}");
-            match inner.get(&name) {
-                Some(zones) => return Ok(Some(zones.clone())),
-                None => {}
+            if let Some(zones) = inner.get(&name) {
+                return Ok(Some(zones.clone()));
             }
 
             if !name.is_root() {
@@ -93,7 +92,7 @@ where
 
         let entry = zdb.entry(name).or_default();
         entry.clear();
-        entry.extend(zones.into_iter().map(|&z| z.clone()));
+        entry.extend(zones.iter().map(|&z| z.clone()));
         Ok(())
     }
 
