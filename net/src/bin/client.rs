@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::Utc;
 use clap::arg;
+use jiff::Timestamp;
 use tracing::trace;
 use tracing_subscriber::EnvFilter;
 use walnut_dns::client::ClientConfiguration;
@@ -106,7 +106,7 @@ async fn lookup(
     });
 
     if let Some(cache) = cache {
-        cache.cleanup(Utc::now()).await?;
+        cache.cleanup(Timestamp::now()).await?;
     }
 
     Ok(())

@@ -27,7 +27,6 @@ bitflags = "2.4.1"
 bytes = "1"
 camino = "1"
 chateau = "0.5"
-chrono = "0.4"
 clap = "4"
 data-encoding = { version = "2.11.1", default-features = false }
 enum-as-inner = "*"
@@ -40,13 +39,14 @@ hyper = "1"
 hyperdriver = "0.12.5"
 idna = "1.1.0"
 ipnet = "2.12.1"
+jiff = { version = "1", default-features = false, features = ["std"] }
 monarch-db = { version = ">=0.1.1" }
 once_cell = "1.21.4"
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 pin-project = "1.1.13"
 rand = "0.9.5"
 ring = "0.17"
-rusqlite = { version = "0.37", features = ["blob", "chrono", "uuid", "trace"] }
+rusqlite = { version = "0.37", features = ["blob", "uuid", "trace"] }
 rustls = { version = "0.23.23", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "1.15"
 rustls-platform-verifier = "0.7"

@@ -8,14 +8,14 @@ use crate::serialize::binary::{
     BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError, Restrict,
 };
 use bitflags::bitflags;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::serialize::sqlite::FromRow;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use super::{RecordID, SqlName, ttl::TimeToLive};
+use super::{RecordID, SqlName, SqlTimestamp, ttl::TimeToLive};
 use crate::rr::Name;
 
 /// From [RFC 6762](https://tools.ietf.org/html/rfc6762#section-10.2)
@@ -80,7 +80,7 @@ pub struct Record<R: RecordData = RData> {
 
     #[cfg(feature = "__dnssec")]
     pub proof: Proof,
-    pub expires: Option<DateTime<Utc>>,
+    pub expires: Option<Timestamp>,
     pub sections: SectionFlags,
 }
 
@@ -138,7 +138,7 @@ impl<R: RecordData> fmt::Display for Record<R> {
             rdata = self.rdata,
             id = self.id,
             sp = self.expires.map(|_| " ").unwrap_or(""),
-            expires = self.expires.map(|dt| dt.to_rfc3339()).unwrap_or("".into()),
+            expires = self.expires.map(|dt| dt.to_string()).unwrap_or("".into()),
             flags = self.sections,
         )?;
 
@@ -277,7 +277,7 @@ impl<R: RecordData> Record<R> {
     /// # Returns
     ///
     /// A mutable reference to this record for method chaining
-    pub fn set_expires(&mut self, expires: DateTime<Utc>) -> &mut Self {
+    pub fn set_expires(&mut self, expires: Timestamp) -> &mut Self {
         self.expires = Some(expires);
         self
     }
@@ -304,7 +304,8 @@ impl<R: RecordData> Record<R> {
     ///
     /// `true` if the record has expired, `false` otherwise
     pub fn expired(&self) -> bool {
-        self.expires.is_some_and(|expires| expires < Utc::now())
+        self.expires
+            .is_some_and(|expires| expires < Timestamp::now())
     }
 
     /// Set the data for this record
@@ -491,7 +492,7 @@ impl<R: RecordData> Record<R> {
     /// # Returns
     ///
     /// The expiration timestamp, or None if no expiration is set
-    pub fn expires(&self) -> Option<DateTime<Utc>> {
+    pub fn expires(&self) -> Option<Timestamp> {
         self.expires
     }
 
@@ -722,7 +723,9 @@ impl FromRow for Record<RData> {
             mdns_cache_flush: row.get("mdns_cache_flush")?,
             #[cfg(feature = "__dnssec")]
             proof: Proof::default(),
-            expires: row.get("expires")?,
+            expires: row
+                .get::<_, Option<SqlTimestamp>>("expires")?
+                .map(Into::into),
             sections: SectionFlags::from_bits_retain(row.get("sections")?),
         })
     }
@@ -837,7 +840,7 @@ impl<R: RecordData> BinEncodable for Record<R> {
 mod tests {
     use super::*;
     use crate::rr::{RecordType, rdata::A};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
 
     fn create_test_name() -> Name {
         Name::from_utf8("test.example.com.").unwrap()
@@ -899,7 +902,7 @@ mod tests {
     #[test]
     fn test_record_expiration() {
         let mut record = create_test_a_record();
-        let future_time = Utc::now() + Duration::hours(1);
+        let future_time = Timestamp::now() + SignedDuration::from_hours(1);
 
         // Initially not expired and no expiration set
         assert!(!record.expired());
@@ -911,7 +914,7 @@ mod tests {
         assert!(!record.expired());
 
         // Set expiration in the past
-        let past_time = Utc::now() - Duration::hours(1);
+        let past_time = Timestamp::now() - SignedDuration::from_hours(1);
         record.set_expires(past_time);
         assert!(record.expired());
 

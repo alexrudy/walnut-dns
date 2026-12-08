@@ -15,7 +15,6 @@ async-trait.workspace = true
 bb8 = { workspace = true, optional = true }
 bytes.workspace = true
 camino.workspace = true
-chrono.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
 data-encoding.workspace = true
 future-eyeballs.workspace = true
@@ -24,11 +23,12 @@ http = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
+jiff.workspace = true
 once_cell.workspace = true
 parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 pin-project.workspace = true
 rand.workspace = true
-rusqlite = { workspace = true, features = ["blob", "chrono", "uuid", "trace"] }
+rusqlite = { workspace = true, features = ["blob", "uuid", "trace"] }
 rustls-pki-types.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true

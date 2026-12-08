@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tracing::{debug, warn};
 use walnut_proto::{
     op::{Message, ResponseCode},
@@ -73,7 +73,7 @@ where
     pub async fn authorize(
         &self,
         update_message: &Decoded<Message>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> (Result<(), ResponseCode>, Option<TSigResponseContext>) {
         // 3.3.3 - Pseudocode for Permission Checking
         //
@@ -108,7 +108,7 @@ where
         &self,
         tsig: &Record<TSIG>,
         request: &Decoded<Message>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> (Result<(), ResponseCode>, TSigResponseContext) {
         let req_id = request.id();
 
@@ -126,7 +126,7 @@ where
                 Err(ResponseCode::NotAuth),
                 TSigResponseContext::unknown_key(
                     req_id,
-                    now.timestamp() as u64,
+                    now.as_second() as u64,
                     tsig.name().clone(),
                 ),
             );
@@ -136,14 +136,14 @@ where
             warn!("invalid TSIG signature: id {req_id}");
             return (
                 Err(ResponseCode::NotAuth),
-                TSigResponseContext::bad_signature(req_id, now.timestamp() as u64, tsigner.clone()),
+                TSigResponseContext::bad_signature(req_id, now.as_second() as u64, tsigner.clone()),
             );
         };
 
         let mut error = None;
         let mut response = Ok(());
 
-        if !range.contains(&(now.timestamp() as u64)) {
+        if !range.contains(&(now.as_second() as u64)) {
             warn!("expired TSIG signature: id {req_id}");
             // "A response indicating a BADTIME error MUST be signed by the same key as the request."
             response = Err(ResponseCode::NotAuth);
@@ -154,7 +154,7 @@ where
             response,
             TSigResponseContext::new(
                 req_id,
-                now.timestamp() as u64,
+                now.as_second() as u64,
                 tsigner.clone(),
                 tsig.rdata.mac.clone(),
                 error,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use walnut_proto::op::Query;
 
 use monarch_db::MonarchDB;
@@ -52,10 +52,10 @@ impl From<bb8::RunError<rusqlite::Error>> for SQLiteCacheError {
 /// let cache = DnsCache::new(manager, config).await?;
 ///
 /// // Cache a successful lookup
-/// cache.insert(&cached_query, Utc::now()).await?;
+/// cache.insert(&cached_query, Timestamp::now()).await?;
 ///
 /// // Retrieve from cache
-/// if let Some(result) = cache.get(query, Utc::now()).await? {
+/// if let Some(result) = cache.get(query, Timestamp::now()).await? {
 ///     // Use cached result
 /// }
 /// ```
@@ -112,7 +112,7 @@ impl SQLiteCache {
     pub async fn insert(
         &self,
         lookup: &QueryLookup,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), SQLiteCacheError> {
         let ttl = if lookup.is_success() {
             lookup.ttl(now)
@@ -160,7 +160,7 @@ impl SQLiteCache {
     pub async fn get(
         &self,
         query: Query,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<QueryLookup>, SQLiteCacheError> {
         let mut connection = self.manager.get().await?;
         crate::block_in_place(|| {
@@ -188,7 +188,7 @@ impl SQLiteCache {
     /// # Errors
     ///
     /// Returns a `CacheError` if the database operation fails.
-    pub async fn cleanup(&self, now: DateTime<Utc>) -> Result<(), SQLiteCacheError> {
+    pub async fn cleanup(&self, now: Timestamp) -> Result<(), SQLiteCacheError> {
         let mut connection = self.manager.get().await?;
         crate::block_in_place(|| {
             let tx = connection.transaction()?;
@@ -202,15 +202,15 @@ impl SQLiteCache {
 
 #[async_trait]
 impl DnsCache for SQLiteCache {
-    async fn insert(&self, lookup: &QueryLookup, now: DateTime<Utc>) -> Result<(), BoxError> {
+    async fn insert(&self, lookup: &QueryLookup, now: Timestamp) -> Result<(), BoxError> {
         self.insert(lookup, now).await.map_err(Into::into)
     }
 
-    async fn get(&self, query: Query, now: DateTime<Utc>) -> Result<Option<QueryLookup>, BoxError> {
+    async fn get(&self, query: Query, now: Timestamp) -> Result<Option<QueryLookup>, BoxError> {
         self.get(query, now).await.map_err(Into::into)
     }
 
-    async fn cleanup(&self, now: DateTime<Utc>) -> Result<(), BoxError> {
+    async fn cleanup(&self, now: Timestamp) -> Result<(), BoxError> {
         self.cleanup(now).await.map_err(Into::into)
     }
 }
@@ -219,6 +219,7 @@ impl DnsCache for SQLiteCache {
 mod tests {
     use super::*;
     use crate::cache::CacheTimestamp;
+    use jiff::SignedDuration;
     use std::str::FromStr;
     use walnut_proto::rr::QueryID;
     use walnut_proto::rr::rdata::SOA;
@@ -234,7 +235,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_insert_and_get_lookup() {
         let cache = create_test_cache().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let query = Query::query(Name::from_str("example.com.").unwrap(), RecordType::A);
         let record = Record::from_rdata(
@@ -247,7 +248,7 @@ mod tests {
             query.clone(),
             vec![record],
             walnut_proto::op::ResponseCode::NoError,
-            CacheTimestamp::from(now + chrono::Duration::seconds(300)),
+            CacheTimestamp::from(now + SignedDuration::from_secs(300)),
         );
 
         lookup.records.authorities.push(Record::from_rdata(
@@ -277,7 +278,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_insert_and_get_nxdomain() {
         let cache = create_test_cache().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let query = Query::query(Name::from_str("nonexistent.com.").unwrap(), RecordType::A);
         let nxdomain = QueryLookup::new(
@@ -285,7 +286,7 @@ mod tests {
             query.clone(),
             vec![],
             walnut_proto::op::ResponseCode::NXDomain,
-            CacheTimestamp::from(now + chrono::Duration::seconds(300)),
+            CacheTimestamp::from(now + SignedDuration::from_secs(300)),
         );
 
         cache.insert(&nxdomain, now).await.unwrap();
@@ -299,8 +300,8 @@ mod tests {
     #[tokio::test]
     async fn test_cache_cleanup() {
         let cache = create_test_cache().await;
-        let now = Utc::now();
-        let past = now - chrono::Duration::seconds(3600);
+        let now = Timestamp::now();
+        let past = now - SignedDuration::from_secs(3600);
 
         let query = Query::query(Name::from_str("expired.com.").unwrap(), RecordType::A);
         let lookup = QueryLookup::new(

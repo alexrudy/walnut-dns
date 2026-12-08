@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use tracing::{debug, error};
 use walnut_proto::ProtocolError;
 use walnut_proto::dnssec::rdata::{DNSKEY, DNSSECRData, KEY, NSEC, NSEC3, NSEC3PARAM, RRSIG};
@@ -681,7 +681,7 @@ where
         secure_keys: &[DnssecSigner],
         zone_class: DNSClass,
     ) -> DnsSecResult<()> {
-        let inception = Utc::now();
+        let inception = Timestamp::now();
 
         rr_set.clear_rrsigs();
 
@@ -870,7 +870,7 @@ where
     async fn update(&mut self, update: &Decoded<Message>) -> Result<bool, ResponseCode> {
         // the spec says to authorize after prereqs, seems better to auth first.
         // TODO: Pass TSigResponseContext back through everything?
-        let (result, _ctx) = self.authorize(update, Utc::now()).await;
+        let (result, _ctx) = self.authorize(update, Timestamp::now()).await;
         result?;
         self.verify_prerequisites(update.prerequisites()).await?;
         self.pre_scan(update.updates()).await?;

@@ -10,7 +10,7 @@
 use core::{fmt, ops::Deref};
 use std::vec::Vec;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +35,7 @@ impl RRSIG {
     pub fn from_rrset(
         rr_set: &RecordSet,
         zone_class: DNSClass,
-        inception: DateTime<Utc>,
+        inception: Timestamp,
         signer: &DnssecSigner,
     ) -> Result<Self, ProtocolError> {
         let expiration = inception + signer.sig_duration();

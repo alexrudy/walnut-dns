@@ -9,7 +9,7 @@ use crate::authority::Records as _;
 use crate::lookup::{EntryMeta, QueryLookup};
 use crate::{ZoneInfo as _, database::FromRow as _};
 use walnut_proto::rr::QueryID;
-use walnut_proto::rr::{Record, SerialNumber, SqlName, Zone, ZoneID};
+use walnut_proto::rr::{Record, SerialNumber, SqlName, SqlTimestamp, Zone, ZoneID};
 
 use super::QueryBuilder;
 
@@ -180,7 +180,7 @@ impl<'c> RecordPersistence<'c> {
                 ":record_type": u16::from(record.record_type()),
                 ":rdata": record.rdata().to_bytes().map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?,
                 ":mdns_cache_flush": record.mdns_cache_flush(),
-                ":expires": record.expires(),
+                ":expires": record.expires().map(SqlTimestamp::from),
                 ":sections": (record.sections | flags).bits(),
             })?;
         }
@@ -213,7 +213,7 @@ impl<'c> RecordPersistence<'c> {
                 ":record_type": u16::from(record.record_type()),
                 ":rdata": record.rdata().to_bytes().map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?,
                 ":mdns_cache_flush": record.mdns_cache_flush(),
-                ":expires": record.expires(),
+                ":expires": record.expires().map(SqlTimestamp::from),
                 ":sections": record.sections.bits(),
             })?;
         }

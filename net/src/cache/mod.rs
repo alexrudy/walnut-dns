@@ -25,13 +25,13 @@
 //! let cache = DnsCache::new(manager, config).await?;
 //!
 //! // Insert a query result into the cache
-//! cache.insert(&cached_query, Utc::now()).await?;
+//! cache.insert(&cached_query, Timestamp::now()).await?;
 //!
 //! // Retrieve from cache
-//! let result = cache.get(query, Utc::now()).await?;
+//! let result = cache.get(query, Timestamp::now()).await?;
 //! ```
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use walnut_proto::op::Query;
 
 use crate::database::Result;
@@ -50,14 +50,14 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[async_trait::async_trait]
 pub trait DnsCache {
     /// Inserts a query result into the cache.
-    async fn insert(&self, lookup: &QueryLookup, now: DateTime<Utc>) -> Result<(), BoxError>;
+    async fn insert(&self, lookup: &QueryLookup, now: Timestamp) -> Result<(), BoxError>;
 
     /// Retrieves a query result from the cache.
-    async fn get(&self, query: Query, now: DateTime<Utc>) -> Result<Option<QueryLookup>, BoxError>;
+    async fn get(&self, query: Query, now: Timestamp) -> Result<Option<QueryLookup>, BoxError>;
 
     /// Cleans up the cache by removing old entries. This is allowed to do nothing.
     #[expect(unused_variables)]
-    async fn cleanup(&self, now: DateTime<Utc>) -> Result<(), BoxError> {
+    async fn cleanup(&self, now: Timestamp) -> Result<(), BoxError> {
         Ok(())
     }
 }
