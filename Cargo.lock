@@ -2705,6 +2705,8 @@ dependencies = [
  "rusqlite",
  "rust-embed",
  "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",

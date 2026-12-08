@@ -31,4 +31,6 @@ walnut-dns = { path = "../net", features = ["pool"] }
 walnut-proto = { path = "../proto", features = ["serde"] }
 
 [dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
 tower.workspace = true
