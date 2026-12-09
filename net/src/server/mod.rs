@@ -99,7 +99,7 @@ where
         let service = self.inner.clone();
         let mut service = std::mem::replace(&mut self.inner, service);
 
-        let request_header = req.metadata.clone();
+        let request_header = req.metadata;
         let queries = req.queries.clone();
 
         Box::pin(async move {
