@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::Poll;
 
 use tracing::trace;
-use walnut_proto::op::{Message, MessageType, ResponseCode};
+use walnut_proto::op::{Message, MessageType, OpCode, ResponseCode};
 
 use crate::authority::{LookupError, Search};
 use crate::cache::QueryLookup;
@@ -19,8 +19,14 @@ pub mod udp;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A layer for applying metadata like the request ID and OpCode
-/// between the request and response.
+/// A layer for finalizing responses.
+///
+/// This is the single place where a response header is derived from the
+/// request header. It captures the request's ID, opcode, RD, CD flags and
+/// question section, passes the request inward, and then stamps those onto
+/// whatever comes back. Errors from inner services are mapped to a response
+/// code by [`response_code_for_error`], so handlers never need to build a
+/// response message just to report a failure.
 #[derive(Debug, Clone)]
 pub struct MessageMetadataLayer {
     _priv: (),
@@ -46,7 +52,26 @@ impl<S> tower::layer::Layer<S> for MessageMetadataLayer {
     }
 }
 
-/// Service for copying message metadata between requests and responses.
+/// Map an error from a request handler to the response code which should be
+/// sent to the client, or `None` if the error is not one which can be
+/// answered (connection-level failures, or a response received as a request).
+pub fn response_code_for_error(error: &HickoryError) -> Option<ResponseCode> {
+    match error {
+        HickoryError::LookupError(LookupError::ResponseCode(code)) => Some(*code),
+        HickoryError::LookupError(_) => Some(ResponseCode::ServFail),
+        // The request could not be understood.
+        HickoryError::Protocol(_) => Some(ResponseCode::FormErr),
+        HickoryError::ResponseAsRequest
+        | HickoryError::NotDnsMessage
+        | HickoryError::Closed
+        | HickoryError::Send(_)
+        | HickoryError::Recv(_)
+        | HickoryError::Panic(_) => None,
+    }
+}
+
+/// Service for deriving response headers from request headers, and for
+/// converting handler errors into responses.
 #[derive(Debug, Clone)]
 pub struct MessageMetadata<S> {
     inner: S,
@@ -74,25 +99,35 @@ where
         let service = self.inner.clone();
         let mut service = std::mem::replace(&mut self.inner, service);
 
-        let id = req.metadata.id;
-        let op_code = req.metadata.op_code;
+        let request_header = req.metadata.clone();
+        let queries = req.queries.clone();
 
         Box::pin(async move {
-            let response = match service.call(req).await {
-                Ok(mut message) => {
-                    message.metadata.op_code = op_code;
-                    message.metadata.id = id;
-                    message
-                }
-                Err(HickoryError::LookupError(LookupError::ResponseCode(code))) => {
-                    Message::error_msg(id, op_code, code)
-                }
-                Err(error) => {
-                    return Err(error);
-                }
+            let mut message = match service.call(req).await {
+                Ok(message) => message,
+                Err(error) => match response_code_for_error(&error) {
+                    Some(code) => {
+                        trace!("responding to request with error: {error}");
+                        Message::error_msg(request_header.id, request_header.op_code, code)
+                    }
+                    None => return Err(error),
+                },
             };
 
-            Ok(response)
+            let metadata = &mut message.metadata;
+            metadata.id = request_header.id;
+            metadata.op_code = request_header.op_code;
+            metadata.message_type = MessageType::Response;
+            metadata.recursion_desired = request_header.recursion_desired;
+            metadata.checking_disabled = request_header.checking_disabled;
+            // This server does not offer recursion.
+            metadata.recursion_available = false;
+
+            if message.queries.is_empty() {
+                message.queries = queries;
+            }
+
+            Ok(message)
         })
     }
 }
@@ -164,7 +199,7 @@ where
                 }
             };
             let lookup = service.call(query).await.map_err(Into::into)?;
-            Ok(dbg!(lookup).into())
+            Ok(lookup.into())
         })
     }
 }
@@ -194,9 +229,15 @@ impl<S> tower::Layer<S> for ValidateRequestLayer {
     }
 }
 
-/// A service that validates an incoming request as a DNS Query,
-/// ensuring that it has one query exactly, and otherwise returning
-/// a FormErr response.
+/// A service which validates the envelope of an incoming request and routes
+/// it by opcode.
+///
+/// - Messages which are responses (QR=1) are rejected with
+///   [`HickoryError::ResponseAsRequest`].
+/// - `Query` messages are passed to the inner service.
+/// - Every other opcode (`Update`, `Notify`, `Status`, unknown) is answered
+///   with `NOTIMP`, rather than being mistaken for a query. When Update
+///   support is wired up, it should be added as a separate arm here.
 #[derive(Debug, Clone)]
 pub struct ValidateRequest<S> {
     inner: S,
@@ -224,9 +265,21 @@ where
     fn call(&mut self, req: Message) -> Self::Future {
         let svc = self.inner.clone();
         let mut svc = std::mem::replace(&mut self.inner, svc);
-        match req.metadata.message_type {
-            MessageType::Query => Box::pin(async move { svc.call(req).await.map_err(Into::into) }),
-            MessageType::Response => Box::pin(async move { Err(HickoryError::ResponseAsRequest) }),
+        match (req.metadata.message_type, req.metadata.op_code) {
+            (MessageType::Response, _) => {
+                Box::pin(async move { Err(HickoryError::ResponseAsRequest) })
+            }
+            (MessageType::Query, OpCode::Query) => {
+                Box::pin(async move { svc.call(req).await.map_err(Into::into) })
+            }
+            (MessageType::Query, op_code) => {
+                trace!("unsupported opcode: {op_code}");
+                Box::pin(async move {
+                    Err(HickoryError::LookupError(LookupError::ResponseCode(
+                        ResponseCode::NotImp,
+                    )))
+                })
+            }
         }
     }
 }

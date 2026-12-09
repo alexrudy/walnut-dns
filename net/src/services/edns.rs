@@ -82,6 +82,18 @@ pub struct EdnsLayer {
     _priv: (),
 }
 
+impl EdnsLayer {
+    pub fn new() -> Self {
+        Self { _priv: () }
+    }
+}
+
+impl Default for EdnsLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<S> tower::Layer<S> for EdnsLayer {
     type Service = EdnsMiddleware<S>;
 
