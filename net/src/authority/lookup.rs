@@ -7,20 +7,91 @@ use walnut_proto::rr::{Record, RecordSet, RecordSetIter};
 
 use super::LookupError;
 
+/// How a query for type `ANY` is answered.
+///
+/// [RFC 8482](https://datatracker.ietf.org/doc/html/rfc8482) lets authoritative servers
+/// decline to return every RRset at a name, because ANY responses are large, are useful for
+/// amplification attacks, and have no well defined semantics for resolvers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnyPolicy {
+    /// Return every RRset at the queried name (RFC 1035 behavior).
+    #[default]
+    Full,
+
+    /// Return a single RRset from the queried name (RFC 8482 section 4.1).
+    Minimal,
+
+    /// Return a synthesized HINFO record, `"RFC8482" ""` (RFC 8482 section 4.2).
+    Hinfo,
+
+    /// Refuse to answer with `NOTIMP` (RFC 8482 section 4.3).
+    NotImp,
+}
+
+impl AnyPolicy {
+    /// All of the policy names, as accepted by [`FromStr`](std::str::FromStr).
+    pub const NAMES: [&'static str; 4] = ["full", "minimal", "hinfo", "notimp"];
+}
+
+impl std::fmt::Display for AnyPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AnyPolicy::Full => "full",
+            AnyPolicy::Minimal => "minimal",
+            AnyPolicy::Hinfo => "hinfo",
+            AnyPolicy::NotImp => "notimp",
+        })
+    }
+}
+
+impl std::str::FromStr for AnyPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "full" => Ok(AnyPolicy::Full),
+            "minimal" => Ok(AnyPolicy::Minimal),
+            "hinfo" => Ok(AnyPolicy::Hinfo),
+            "notimp" => Ok(AnyPolicy::NotImp),
+            other => Err(format!(
+                "unknown ANY policy {other:?}, expected one of: {}",
+                Self::NAMES.join(", ")
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct LookupOptions {
     /// Whether to enable DNSSEC validation.
     pub dnssec_ok: bool,
+
+    /// How to answer queries for type ANY.
+    pub any_policy: AnyPolicy,
 }
 
 impl LookupOptions {
     pub fn for_dnssec(dnssec_ok: bool) -> Self {
-        Self { dnssec_ok }
+        Self {
+            dnssec_ok,
+            ..Self::default()
+        }
+    }
+
+    /// Set the policy for answering ANY queries.
+    pub fn with_any_policy(mut self, any_policy: AnyPolicy) -> Self {
+        self.any_policy = any_policy;
+        self
     }
 
     pub fn dnssec_ok(&self) -> bool {
         self.dnssec_ok
+    }
+
+    pub fn any_policy(&self) -> AnyPolicy {
+        self.any_policy
     }
 }
 
