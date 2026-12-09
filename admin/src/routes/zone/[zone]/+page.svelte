@@ -15,7 +15,7 @@
 </svelte:head>
 
 <p class="mb-2 text-sm">
-	<a href={resolve('/')} class="text-blue-700 hover:underline">← All zones</a>
+	<a href={resolve('/')} class="text-blue-700 hover:underline dark:text-blue-400">← All zones</a>
 </p>
 
 <div class="mb-4 flex items-center justify-between gap-4">

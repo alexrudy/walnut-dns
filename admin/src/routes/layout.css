@@ -1,3 +1,25 @@
 @import 'tailwindcss';
 @plugin '@tailwindcss/forms';
 @plugin '@tailwindcss/typography';
+
+/* Dark mode follows the system setting, as do Tailwind's `dark:` classes. */
+:root {
+	color-scheme: light dark;
+}
+
+@layer base {
+	@media (prefers-color-scheme: dark) {
+		body {
+			background-color: var(--color-gray-950);
+			color: var(--color-gray-100);
+		}
+
+		/* The forms plugin makes fields white. These outrank that, but not a checked box. */
+		html input,
+		html select,
+		html textarea,
+		input[type] {
+			background-color: var(--color-gray-900);
+		}
+	}
+}
