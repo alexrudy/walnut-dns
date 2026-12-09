@@ -1,6 +1,10 @@
-import { getZone } from '#lib/walnut.ts';
+import { getZone, listRecords } from '#lib/walnut.ts';
 import type { PageLoad } from './$types';
 
 export const load: PageLoad = async ({ fetch, params }) => {
-	return { zone: await getZone(fetch, params.zone) };
+	const [zone, records] = await Promise.all([
+		getZone(fetch, params.zone),
+		listRecords(fetch, params.zone)
+	]);
+	return { zone, records };
 };

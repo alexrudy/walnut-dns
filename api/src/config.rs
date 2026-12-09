@@ -35,6 +35,7 @@ impl Default for DatabaseConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// Host to bind to
     pub host: String,
@@ -49,5 +50,32 @@ impl Default for ServerConfig {
             host: Ipv4Addr::LOCALHOST.to_string(),
             port: 8080,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(toml: &str) -> (String, u16) {
+        let config: Config = config::Config::builder()
+            .add_source(config::File::from_str(toml, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        (config.server.host, config.server.port)
+    }
+
+    #[test]
+    fn server_settings_default_individually() {
+        let local = "127.0.0.1".to_string();
+        assert_eq!(server(""), (local.clone(), 8080));
+        assert_eq!(server("[server]"), (local.clone(), 8080));
+        assert_eq!(server("[server]\nport = 9000"), (local, 9000));
+        assert_eq!(
+            server("[server]\nhost = \"::1\""),
+            ("::1".to_string(), 8080)
+        );
     }
 }

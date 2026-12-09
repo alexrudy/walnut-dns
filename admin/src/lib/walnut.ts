@@ -1,5 +1,5 @@
 import { error } from '@sveltejs/kit';
-import type { ToggleableStatus, Zone, ZoneSummary } from '#lib/types.ts';
+import type { DnsRecord, RecordInput, ToggleableStatus, Zone, ZoneSettings } from '#lib/types.ts';
 
 type Fetch = typeof fetch;
 
@@ -12,7 +12,11 @@ async function request(fetch: Fetch, path: string, init?: RequestInit): Promise<
 		error(502, 'Unable to reach the walnut-api server');
 	}
 
-	if (response.status === 404) error(404, 'Not found');
+	// Rejected changes explain themselves in the body.
+	if (response.status >= 400 && response.status < 500) {
+		const fallback = response.status === 404 ? 'Not found' : `Rejected (${response.status})`;
+		error(response.status, (await response.text()) || fallback);
+	}
 	if (!response.ok) {
 		console.error(`walnut-api responded ${response.status} for ${path}`);
 		error(502, `walnut-api responded with ${response.status}`);
@@ -21,25 +25,43 @@ async function request(fetch: Fetch, path: string, init?: RequestInit): Promise<
 }
 
 /** All zones, without records. */
-export async function listZones(fetch: Fetch): Promise<ZoneSummary[]> {
+export async function listZones(fetch: Fetch): Promise<Zone[]> {
 	const response = await request(fetch, '');
 	return response.json();
 }
 
-/** A single zone, including its records. */
+/** A single zone. */
 export async function getZone(fetch: Fetch, id: string): Promise<Zone> {
 	const response = await request(fetch, encodeURIComponent(id));
 	return response.json();
 }
 
-export async function setZoneStatus(
+function send(fetch: Fetch, method: string, path: string, body: unknown): Promise<Response> {
+	return request(fetch, path, {
+		method,
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify(body)
+	});
+}
+
+export async function updateZone(
 	fetch: Fetch,
 	id: string,
-	status: ToggleableStatus
+	changes: Partial<ZoneSettings> & { status?: ToggleableStatus }
 ): Promise<void> {
-	await request(fetch, encodeURIComponent(id), {
-		method: 'PATCH',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ status })
-	});
+	await send(fetch, 'PATCH', encodeURIComponent(id), changes);
+}
+
+export async function listRecords(fetch: Fetch, id: string): Promise<DnsRecord[]> {
+	const response = await request(fetch, `${encodeURIComponent(id)}/records`);
+	return response.json();
+}
+
+/** Remove a record, add one, or both at once to replace it. */
+export async function changeRecord(
+	fetch: Fetch,
+	zone: string,
+	change: { remove?: string; add?: RecordInput }
+): Promise<void> {
+	await send(fetch, 'POST', `${encodeURIComponent(zone)}/records`, change);
 }

@@ -2,7 +2,7 @@
 	import { invalidateAll } from '$app/navigation';
 	import { isHttpError } from '@sveltejs/kit';
 	import type { ZoneStatus } from '#lib/types.ts';
-	import { setZoneStatus } from '#lib/walnut.ts';
+	import { updateZone } from '#lib/walnut.ts';
 
 	let { id, status }: { id: string; status: ZoneStatus } = $props();
 
@@ -15,7 +15,7 @@
 		pending = true;
 		message = '';
 		try {
-			await setZoneStatus(fetch, id, next);
+			await updateZone(fetch, id, { status: next });
 			await invalidateAll();
 		} catch (cause) {
 			message = isHttpError(cause) ? cause.body.message : 'Unable to update the zone';
