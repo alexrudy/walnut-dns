@@ -1,26 +1,62 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+//! Limits on recursive resolution.
+//!
+//! These layers are stateless: the state they enforce (depth, upstream query
+//! count) is carried by the request's [`ResolveContext`], so one limiter
+//! instance can serve any number of concurrent resolutions, and clones of the
+//! service can't disagree with each other. Whoever issues a sub-query is
+//! responsible for deriving it with [`DnsQuery::child`], which deepens the
+//! context and shares the query budget.
 
+use crate::messages::{DnsQuery, ResolveContext};
+
+/// A request which carries a [`ResolveContext`].
+pub trait HasContext {
+    fn context(&self) -> &ResolveContext;
+}
+
+impl HasContext for DnsQuery {
+    fn context(&self) -> &ResolveContext {
+        DnsQuery::context(self)
+    }
+}
+
+/// Layer which rejects requests nested deeper than `max_depth`.
+#[derive(Debug, Clone)]
+pub struct RecursionLimitLayer {
+    max_depth: usize,
+}
+
+impl RecursionLimitLayer {
+    pub fn new(max_depth: usize) -> Self {
+        Self { max_depth }
+    }
+}
+
+impl<S> tower::Layer<S> for RecursionLimitLayer {
+    type Service = RecursionLimit<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RecursionLimit::new(inner, self.max_depth)
+    }
+}
+
+/// Rejects requests whose context depth is at or beyond `max_depth`.
 #[derive(Debug, Clone)]
 pub struct RecursionLimit<S> {
-    /// Inner service which is called repeatedly.
     inner: S,
-
     max_depth: usize,
-    depth: usize,
 }
 
 impl<S> RecursionLimit<S> {
-    pub fn reset(&mut self) {
-        self.depth = 0;
+    pub fn new(inner: S, max_depth: usize) -> Self {
+        Self { inner, max_depth }
     }
 }
 
 impl<S, R> tower::Service<R> for RecursionLimit<S>
 where
     S: tower::Service<R>,
+    R: HasContext,
 {
     type Response = S::Response;
 
@@ -36,12 +72,10 @@ where
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        if self.depth >= self.max_depth {
+        if req.context().depth() >= self.max_depth {
             return self::future::RecursionLimitFuture::limit(self.max_depth);
         }
-        let future = self.inner.call(req);
-        self.depth += 1;
-        self::future::RecursionLimitFuture::future(future)
+        self::future::RecursionLimitFuture::future(self.inner.call(req))
     }
 }
 
@@ -81,26 +115,47 @@ impl<E> LimitError<E> {
     }
 }
 
+/// Layer which limits the total number of requests in one resolution.
+#[derive(Debug, Clone)]
+pub struct QueryCountLimitLayer {
+    limit: usize,
+}
+
+impl QueryCountLimitLayer {
+    pub fn new(limit: usize) -> Self {
+        Self { limit }
+    }
+}
+
+impl<S> tower::Layer<S> for QueryCountLimitLayer {
+    type Service = QueryCountLimit<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        QueryCountLimit::new(inner, self.limit)
+    }
+}
+
+/// Charges each request against the context's shared query budget, and
+/// rejects it once `limit` requests have already been made.
+///
+/// The count lives in the [`ResolveContext`], so it is scoped to one
+/// top-level resolution rather than to the service or its clones.
 #[derive(Debug, Clone)]
 pub struct QueryCountLimit<S> {
     inner: S,
-    count: Arc<AtomicUsize>,
     limit: usize,
 }
 
 impl<S> QueryCountLimit<S> {
     pub fn new(inner: S, limit: usize) -> Self {
-        Self {
-            inner,
-            count: Arc::new(AtomicUsize::new(0)),
-            limit,
-        }
+        Self { inner, limit }
     }
 }
 
 impl<S, R> tower::Service<R> for QueryCountLimit<S>
 where
     S: tower::Service<R>,
+    R: HasContext,
 {
     type Response = S::Response;
 
@@ -116,12 +171,10 @@ where
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        let depth = self.count.fetch_add(1, Ordering::Relaxed);
-        if depth >= self.limit {
+        if req.context().charge() >= self.limit {
             return self::future::LimitFuture::limit(self.limit);
         }
-        let future = self.inner.call(req);
-        self::future::LimitFuture::future(future)
+        self::future::LimitFuture::future(self.inner.call(req))
     }
 }
 
@@ -218,6 +271,77 @@ mod future {
                     Poll::Ready(Err(LimitError::CountExceeded(*limit)))
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::convert::Infallible;
+
+    use tower::{Service, ServiceExt as _};
+    use walnut_proto::{
+        op::Query,
+        rr::{Name, RecordType},
+    };
+
+    use super::*;
+
+    fn query() -> DnsQuery {
+        DnsQuery::new(
+            Query::query(Name::from_utf8("example.com.").unwrap(), RecordType::A),
+            None,
+        )
+    }
+
+    fn ok() -> impl Service<DnsQuery, Response = (), Error = Infallible, Future: Send> + Clone {
+        tower::service_fn(|_: DnsQuery| async { Ok::<_, Infallible>(()) })
+    }
+
+    #[tokio::test]
+    async fn depth_comes_from_request() {
+        let svc = RecursionLimit::new(ok(), 2);
+
+        let q = query();
+        let q1 = q.child(q.query().clone());
+        let q2 = q1.child(q1.query().clone());
+
+        svc.clone().oneshot(q).await.unwrap();
+        svc.clone().oneshot(q1).await.unwrap();
+        assert!(matches!(
+            svc.clone().oneshot(q2).await,
+            Err(RecursionError::DepthExceeded(2))
+        ));
+    }
+
+    #[tokio::test]
+    async fn depth_is_not_shared_between_resolutions() {
+        let svc = RecursionLimit::new(ok(), 1);
+        for _ in 0..5 {
+            svc.clone().oneshot(query()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn count_is_shared_across_clones_and_children_of_one_resolution() {
+        let svc = QueryCountLimit::new(ok(), 3);
+        let q = query();
+        let child = q.child(q.query().clone());
+
+        svc.clone().oneshot(q.clone()).await.unwrap();
+        svc.clone().oneshot(child.clone()).await.unwrap();
+        svc.clone().oneshot(q).await.unwrap();
+        assert!(matches!(
+            svc.clone().oneshot(child).await,
+            Err(LimitError::CountExceeded(3))
+        ));
+    }
+
+    #[tokio::test]
+    async fn count_is_scoped_to_one_resolution() {
+        let svc = QueryCountLimit::new(ok(), 1);
+        for _ in 0..5 {
+            svc.clone().oneshot(query()).await.unwrap();
         }
     }
 }
