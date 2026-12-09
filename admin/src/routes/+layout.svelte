@@ -13,7 +13,7 @@
 
 <header class="border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
 	<div class="mx-auto max-w-5xl px-4 py-3">
-		<a href={resolve('/')} class="text-lg font-semibold">Walnut DNS</a>
+		<a href={resolve('/')} class="text-lg font-semibold">🌳 Walnut DNS</a>
 	</div>
 </header>
 
