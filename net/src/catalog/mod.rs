@@ -217,7 +217,13 @@ async fn lookup_response(
                 } else if e.is_name_exists() {
                     tracing::trace!("NameExists error");
                     lookup.set_response_code(ResponseCode::NoError);
-                };
+                } else {
+                    // Anything else is an internal failure, and must not be
+                    // reported as an empty NOERROR (NODATA) answer.
+                    tracing::warn!("authoritative lookup failed: {e}");
+                    lookup.set_response_code(ResponseCode::ServFail);
+                    return lookup;
+                }
                 None
             }
         };

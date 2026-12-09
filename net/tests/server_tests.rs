@@ -202,8 +202,8 @@ async fn test_server_no_response_on_response() {
     let catalog = new_catalog().await;
 
     let svc = tower::ServiceBuilder::new()
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -219,6 +219,76 @@ async fn test_server_no_response_on_response() {
         matches!(result, Err(HickoryError::ResponseAsRequest)),
         "server must not produce a response for a response message, got: {result:?}"
     );
+}
+
+/// Every opcode other than Query must be answered NOTIMP (not treated as a lookup), with the
+/// request's ID, opcode, RD and CD echoed back.
+#[tokio::test]
+async fn test_server_unsupported_opcodes_notimp() {
+    subscribe();
+
+    for op_code in [OpCode::Update, OpCode::Notify, OpCode::Status] {
+        let catalog = new_catalog().await;
+        let svc = tower::ServiceBuilder::new()
+            .layer(MessageMetadataLayer::new())
+            .layer(ValidateRequestLayer::new())
+            .layer(ValidateLookupLayer::new())
+            .service(CatalogService::new(catalog));
+
+        let mut message = Message::query();
+        message.metadata.id = 0x1234;
+        message.metadata.op_code = op_code;
+        message.metadata.recursion_desired = true;
+        message.metadata.checking_disabled = true;
+        message.add_query(Query::query(
+            Name::from_str("www.example.com.").unwrap(),
+            RecordType::A,
+        ));
+
+        let response = svc.oneshot(message).await.expect("must produce a response");
+
+        assert_eq!(
+            response.metadata.response_code,
+            ResponseCode::NotImp,
+            "{op_code}"
+        );
+        assert_eq!(response.metadata.op_code, op_code);
+        assert_eq!(response.metadata.id, 0x1234);
+        assert_eq!(response.metadata.message_type, MessageType::Response);
+        assert!(response.metadata.recursion_desired);
+        assert!(response.metadata.checking_disabled);
+        assert!(!response.metadata.recursion_available);
+        assert!(response.answers.is_empty());
+        assert_eq!(response.queries.len(), 1, "question must be echoed");
+    }
+}
+
+/// Plain queries still work through the full stack, and get RD echoed.
+#[tokio::test]
+async fn test_server_query_echoes_request_flags() {
+    subscribe();
+
+    let catalog = new_catalog().await;
+    let svc = tower::ServiceBuilder::new()
+        .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
+        .layer(ValidateLookupLayer::new())
+        .service(CatalogService::new(catalog));
+
+    for rd in [true, false] {
+        let mut message = Message::query();
+        message.metadata.id = 7;
+        message.metadata.recursion_desired = rd;
+        message.add_query(Query::query(
+            Name::from_str("www.example.com.").unwrap(),
+            RecordType::A,
+        ));
+
+        let response = svc.clone().oneshot(message).await.unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.metadata.recursion_desired, rd);
+        assert!(!response.answers.is_empty());
+    }
 }
 
 #[allow(unused)]
@@ -465,8 +535,8 @@ async fn server_thread_udp(udp_socket: UdpSocket, shutdown: oneshot::Receiver<()
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -487,8 +557,8 @@ async fn server_thread_tcp(tcp_listener: TcpListener, shutdown: oneshot::Receive
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -512,8 +582,8 @@ async fn server_thread_tls(
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -549,8 +619,8 @@ async fn server_thread_https(
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 

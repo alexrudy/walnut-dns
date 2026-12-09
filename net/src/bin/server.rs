@@ -7,9 +7,10 @@ use walnut_dns::{
     Catalog, SqliteStore,
     messages::server::Decoded,
     server::{
-        CatalogService, MessageMetadataLayer, ValidateLookupLayer,
+        CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
         udp::{DnsOverUdp, UdpListener},
     },
+    services::edns::EdnsLayer,
 };
 use walnut_proto::op::Message;
 
@@ -64,6 +65,8 @@ async fn server(
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
         .layer(MessageMetadataLayer::new())
+        .layer(EdnsLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
