@@ -552,6 +552,16 @@ where
         query_type: RecordType,
         lookup_options: LookupOptions,
     ) -> LookupControlFlow<LookupRecords> {
+        // Names at or below a delegation are not ours to answer: refer the client to the
+        // child zone's nameservers. A transfer is always for the whole zone, so it is exempt.
+        if query_type != RecordType::AXFR
+            && ZoneInfo::zone_type(self.0).is_authoritative()
+            && let Some(cut) = self.zone_cut(name, query_type)
+        {
+            tracing::trace!(%name, cut=%cut.name(), "name is delegated, referring");
+            return LookupControlFlow::Continue(Ok(self.referral(cut, lookup_options)));
+        }
+
         let (result, additionals) = if query_type == RecordType::AXFR {
             self.lookup_axfr(lookup_options).await
         } else if query_type == RecordType::ANY {
@@ -749,6 +759,63 @@ where
             ))),
             None,
         )
+    }
+
+    /// The delegation which covers `name`, if there is one: the NS RRset at the zone cut.
+    ///
+    /// A zone cut is a name below the apex which has NS records. If cuts are nested, the
+    /// one closest to the apex wins, since everything below it belongs to the child zone.
+    /// A query for DS at the cut itself is not covered, because the DS record lives in
+    /// the parent zone ([RFC 4035](https://datatracker.ietf.org/doc/html/rfc4035#section-3.1.4.1)).
+    fn zone_cut(&self, name: &Name, query_type: RecordType) -> Option<RecordSet> {
+        let origin = ZoneInfo::origin(self.0);
+        if !origin.zone_of(name) {
+            return None;
+        }
+
+        let mut cut = None;
+        let mut candidate = name.clone();
+        while candidate != *origin && origin.zone_of(&candidate) {
+            let ds_at_cut = query_type == RecordType::DS && candidate == *name;
+            if !ds_at_cut
+                && let Some(ns) = self
+                    .rrsets_at(&candidate)
+                    .into_iter()
+                    .find(|rrset| rrset.record_type() == RecordType::NS)
+            {
+                cut = Some(ns);
+            }
+            candidate = candidate.base_name();
+        }
+        cut
+    }
+
+    /// Build a referral for a zone cut, including glue for any of its nameservers
+    /// which have addresses in this zone.
+    ///
+    /// Glue is looked up directly, never through wildcards, since a synthesized address
+    /// would be a lie about a nameserver.
+    fn referral(&self, ns: RecordSet, lookup_options: LookupOptions) -> LookupRecords {
+        let origin = ZoneInfo::origin(self.0);
+
+        let mut glue: Vec<Arc<RecordSet>> = Vec::new();
+        for record in ns.records(false) {
+            let Some(target) = record.data().as_ns().map(|ns| &ns.0) else {
+                continue;
+            };
+            if !origin.zone_of(target) {
+                continue;
+            }
+            for rrset in self.rrsets_at(target) {
+                if matches!(rrset.record_type(), RecordType::A | RecordType::AAAA)
+                    && !glue.iter().any(|g| **g == rrset)
+                {
+                    glue.push(Arc::new(rrset));
+                }
+            }
+        }
+
+        LookupRecords::referral(Arc::new(ns), glue, lookup_options)
     }
 
     /// All of the RRsets at exactly this name.

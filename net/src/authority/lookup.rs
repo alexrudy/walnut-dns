@@ -160,6 +160,30 @@ impl LookupRecords {
         }
     }
 
+    /// A referral to the nameservers of a delegated child zone.
+    ///
+    /// `ns` is the NS RRset at the zone cut, and `glue` holds the address records
+    /// for those nameservers which this zone knows about.
+    pub fn referral(ns: Arc<RecordSet>, glue: Vec<Arc<RecordSet>>, options: LookupOptions) -> Self {
+        Self {
+            options,
+            kind: LookupKind::Referral { ns, glue },
+        }
+    }
+
+    /// Whether this result is a referral to a delegated zone, rather than an answer.
+    pub fn is_referral(&self) -> bool {
+        matches!(self.kind, LookupKind::Referral { .. })
+    }
+
+    /// Split a referral into its NS RRset and glue records.
+    pub fn into_referral(self) -> Option<(Arc<RecordSet>, Vec<Arc<RecordSet>>)> {
+        match self.kind {
+            LookupKind::Referral { ns, glue } => Some((ns, glue)),
+            _ => None,
+        }
+    }
+
     pub fn any(rrsets: Vec<Arc<RecordSet>>, query_name: Name, options: LookupOptions) -> Self {
         Self {
             options,
@@ -184,6 +208,7 @@ impl LookupRecords {
                         .map_or(0, |a| a.iter().map(|rrset| rrset.len()).sum())
             }
             LookupKind::SOA(_) => 1,
+            LookupKind::Referral { .. } => self.iter().count(),
             LookupKind::AXFR { .. } => self.iter().count(),
             LookupKind::ANY { .. } => self.iter().count(),
         }
@@ -198,6 +223,7 @@ impl LookupRecords {
             LookupKind::Empty => None,
             LookupKind::Records { answers, .. } => answers.first().cloned(),
             LookupKind::SOA(soa) => Some(soa.clone()),
+            LookupKind::Referral { ns, .. } => Some(ns.clone()),
             LookupKind::AXFR { soa, .. } => Some(soa.clone()),
             LookupKind::ANY { .. } => None,
         }
@@ -208,6 +234,7 @@ impl LookupRecords {
             LookupKind::Empty => None,
             LookupKind::Records { answers, .. } => Some(answers.clone()),
             LookupKind::SOA(_) => None,
+            LookupKind::Referral { ns, .. } => Some(vec![ns.clone()]),
             LookupKind::AXFR { records, .. } => Some(records.clone()),
             LookupKind::ANY { .. } => None,
         }
@@ -222,6 +249,7 @@ impl LookupRecords {
             LookupKind::Empty => None,
             LookupKind::Records { additionals, .. } => additionals.take(),
             LookupKind::SOA(_) => None,
+            LookupKind::Referral { .. } => None,
             LookupKind::AXFR { .. } => None,
             LookupKind::ANY { .. } => None,
         }
@@ -239,6 +267,12 @@ enum LookupKind {
 
     #[allow(clippy::upper_case_acronyms)]
     SOA(Arc<RecordSet>),
+
+    /// A delegation to a child zone: the NS RRset at the cut, and glue for it.
+    Referral {
+        ns: Arc<RecordSet>,
+        glue: Vec<Arc<RecordSet>>,
+    },
 
     #[allow(clippy::upper_case_acronyms)]
     AXFR {
@@ -262,7 +296,7 @@ impl<'r> IntoIterator for &'r LookupRecords {
             LookupKind::Empty => LookupRecordIter {
                 inner: LookupIter::Empty,
             },
-            LookupKind::SOA(record) => LookupRecordIter {
+            LookupKind::SOA(record) | LookupKind::Referral { ns: record, .. } => LookupRecordIter {
                 inner: LookupIter::Records(RrsetRecordsIter::new(vec![
                     record.records(self.options.dnssec_ok),
                 ])),
