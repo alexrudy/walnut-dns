@@ -1,3 +1,4 @@
+use crate::codec::MAX_RECEIVE_BUFFER_SIZE;
 use walnut_proto::op::{Edns, Metadata, ResponseCode};
 
 use walnut_proto::op::Message;
@@ -6,11 +7,21 @@ use walnut_proto::op::Message;
 #[derive(Debug, Clone)]
 pub struct EdnsMiddleware<S> {
     service: S,
+    max_payload: u16,
 }
 
 impl<S> EdnsMiddleware<S> {
     pub fn new(service: S) -> Self {
-        Self { service }
+        Self::with_max_payload(service, MAX_RECEIVE_BUFFER_SIZE as u16)
+    }
+
+    /// Create the middleware, advertising `max_payload` as the largest UDP
+    /// payload this server will send or accept.
+    pub fn with_max_payload(service: S, max_payload: u16) -> Self {
+        Self {
+            service,
+            max_payload: max_payload.max(512),
+        }
     }
 
     // The error is the response to send, so it is a whole message.
@@ -25,8 +36,10 @@ impl<S> EdnsMiddleware<S> {
             // check our version against the request
             // TODO: what version are we?
             let our_version = 0;
-            resp_edns.set_dnssec_ok(true);
-            resp_edns.set_max_payload(req_edns.max_payload().max(512));
+            // Echo the client's DO bit, and negotiate the payload size: the client's
+            // advertised size, bounded by what this server is willing to send.
+            resp_edns.set_dnssec_ok(req_edns.flags().dnssec_ok);
+            resp_edns.set_max_payload(req_edns.max_payload().clamp(512, self.max_payload));
             resp_edns.set_version(our_version);
 
             if req_edns.version() > our_version {
@@ -79,12 +92,20 @@ where
 
 #[derive(Debug, Clone)]
 pub struct EdnsLayer {
-    _priv: (),
+    max_payload: u16,
 }
 
 impl EdnsLayer {
     pub fn new() -> Self {
-        Self { _priv: () }
+        Self {
+            max_payload: MAX_RECEIVE_BUFFER_SIZE as u16,
+        }
+    }
+
+    /// Set the largest UDP payload size advertised to clients.
+    pub fn with_max_payload(mut self, max_payload: u16) -> Self {
+        self.max_payload = max_payload.max(512);
+        self
     }
 }
 
@@ -98,7 +119,7 @@ impl<S> tower::Layer<S> for EdnsLayer {
     type Service = EdnsMiddleware<S>;
 
     fn layer(&self, service: S) -> Self::Service {
-        EdnsMiddleware::new(service)
+        EdnsMiddleware::with_max_payload(service, self.max_payload)
     }
 }
 
@@ -163,5 +184,68 @@ mod future {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use walnut_proto::op::{Edns, Message, ResponseCode};
+
+    use super::*;
+
+    fn request(version: u8, payload: u16, dnssec_ok: bool) -> Message {
+        let mut message = Message::query();
+        let mut edns = Edns::new();
+        edns.set_version(version);
+        edns.set_max_payload(payload);
+        edns.set_dnssec_ok(dnssec_ok);
+        message.set_edns(edns);
+        message
+    }
+
+    fn negotiate(request: &Message) -> Edns {
+        EdnsMiddleware::new(())
+            .handle_edns(request)
+            .expect("no error")
+            .expect("edns present")
+    }
+
+    #[test]
+    fn no_edns_in_request_means_none_in_response() {
+        assert!(
+            EdnsMiddleware::new(())
+                .handle_edns(&Message::query())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn payload_is_bounded_by_server_limit() {
+        let edns = negotiate(&request(0, 65_000, false));
+        assert_eq!(edns.max_payload(), MAX_RECEIVE_BUFFER_SIZE as u16);
+
+        let edns = negotiate(&request(0, 1232, false));
+        assert_eq!(edns.max_payload(), 1232);
+
+        // Values below 512 are treated as 512 (RFC 6891 6.2.3).
+        let edns = negotiate(&request(0, 100, false));
+        assert_eq!(edns.max_payload(), 512);
+    }
+
+    #[test]
+    fn dnssec_ok_mirrors_request() {
+        assert!(negotiate(&request(0, 1232, true)).flags().dnssec_ok);
+        assert!(!negotiate(&request(0, 1232, false)).flags().dnssec_ok);
+    }
+
+    #[test]
+    fn unknown_version_is_badvers() {
+        let response = EdnsMiddleware::new(())
+            .handle_edns(&request(1, 1232, false))
+            .expect_err("must reject version 1");
+        let edns = response.edns.as_ref().expect("BADVERS carries an OPT");
+        assert_eq!(edns.rcode_high(), ResponseCode::BADVERS.high());
+        assert_eq!(edns.version(), 0);
     }
 }
