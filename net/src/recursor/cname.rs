@@ -9,9 +9,6 @@ use crate::authority::LookupError;
 use crate::lookup::QueryLookup;
 
 use crate::messages::DnsQuery;
-use crate::recursor::limit::LimitError;
-
-use super::limit::QueryCountLimit;
 
 #[derive(Debug, Clone)]
 pub struct CNameResolverLayer {
@@ -79,7 +76,8 @@ where
 /// CNAME Resolution algorithm.
 async fn resolve_cname<S>(
     request: &DnsQuery,
-    service: &QueryCountLimit<S>,
+    service: &S,
+    cname_limit: usize,
     mut response: QueryLookup,
 ) -> Result<QueryLookup, LookupError>
 where
@@ -103,6 +101,7 @@ where
 
     // Start resolving CNAME chain, with a limit on the number of entries we will resolve.
     let mut cname_chain = Vec::new();
+    let mut followed = 0;
 
     for record in response.records.iter() {
         let RData::CNAME(name) = record.rdata() else {
@@ -119,20 +118,16 @@ where
             continue;
         }
         trace!("Processing {}", record.name());
-        let cname_query = Query::query(name.0.clone(), query_type);
-        let cname_dns_query = DnsQuery::new(cname_query, request.extensions().cloned());
+        if followed >= cname_limit {
+            warn!("CNAME limit exceeded: {} queries", cname_limit);
+            return Ok(response);
+        }
+        followed += 1;
 
-        // Query depth is implicitly checked by QueryCountLimit
-        let cname_response = match service.clone().oneshot(cname_dns_query).await {
-            Ok(cname_response) => cname_response,
-            Err(LimitError::Service(error)) => {
-                return Err(error);
-            }
-            Err(LimitError::CountExceeded(limit)) => {
-                warn!("CNAME limit exceeded: {} queries", limit);
-                return Ok(response);
-            }
-        };
+        // The sub-query shares the resolution budget, so outer depth and
+        // query-count limits apply to it.
+        let cname_dns_query = request.child(Query::query(name.0.clone(), query_type));
+        let cname_response = service.clone().oneshot(cname_dns_query).await?;
         cname_chain.extend(cname_response.records().answers.iter().filter_map(|rr| {
             if rr.record_type() == query_type || rr.record_type() == RecordType::CNAME {
                 trace!(type=%rr.record_type(), "Adding {} to chain", rr.name());
@@ -173,7 +168,6 @@ mod future {
 
     use crate::{
         authority::LookupError, lookup::QueryLookup, messages::DnsQuery,
-        recursor::limit::QueryCountLimit,
     };
 
     use super::resolve_cname;
@@ -189,7 +183,8 @@ mod future {
     pub struct CNameResolverFuture<S, F> {
         #[pin]
         future: State<F>,
-        service: QueryCountLimit<S>,
+        service: S,
+        cname_limit: usize,
         request: DnsQuery,
     }
 
@@ -197,7 +192,8 @@ mod future {
         pub(super) fn new(future: F, service: S, request: DnsQuery, limit: usize) -> Self {
             Self {
                 future: State::Poll(future),
-                service: QueryCountLimit::new(service, limit),
+                service,
+                cname_limit: limit,
                 request,
             }
         }
@@ -252,8 +248,9 @@ mod future {
 
                 let query = this.request.clone();
                 let service = this.service.clone();
+                let limit = *this.cname_limit;
                 this.future.set(State::CName(Box::pin(async move {
-                    resolve_cname(&query, &service, response).await
+                    resolve_cname(&query, &service, limit, response).await
                 })));
             }
         }
