@@ -9,6 +9,7 @@ use walnut_dns::{
     messages::server::Decoded,
     server::{
         CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
+        stream::DnsOverStream,
         udp::{DnsOverUdp, UdpListener},
     },
     services::edns::EdnsLayer,
@@ -83,18 +84,34 @@ async fn server(
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
-    let socket = tokio::net::UdpSocket::bind((address, port)).await?;
-    let server = Server::builder()
-        .with_shared_service(catalog_svc)
-        .with_acceptor(UdpListener::new(socket.into()))
+    // Bind both before serving, so a conflict on either fails startup.
+    let udp_socket = tokio::net::UdpSocket::bind((address, port)).await?;
+    let tcp_listener = tokio::net::TcpListener::bind((address, port)).await?;
+
+    let udp = Server::builder()
+        .with_shared_service(catalog_svc.clone())
+        .with_acceptor(UdpListener::new(udp_socket.into()))
         .with_protocol(DnsOverUdp::new())
         .with_tokio()
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         });
 
-    println!("Server started on {address}:{port}");
-    server.await?;
+    // TCP is required by RFC 7766: clients retry over TCP when a UDP response is truncated.
+    let tcp = Server::builder()
+        .with_shared_service(catalog_svc)
+        .with_acceptor(tcp_listener)
+        .with_protocol(DnsOverStream::tcp())
+        .with_tokio()
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        });
+
+    println!("Server started on {address}:{port} (udp, tcp)");
+    tokio::try_join!(
+        async { udp.await.map_err(Box::<dyn std::error::Error>::from) },
+        async { tcp.await.map_err(Box::<dyn std::error::Error>::from) },
+    )?;
     println!("...end");
     Ok(())
 }
