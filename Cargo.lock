@@ -202,27 +202,6 @@ dependencies = [
 
 [[package]]
 name = "chateau"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "769e6b3ace61a482125c0957f4102e455cee6874bfc62bf1a58019c65903f970"
-dependencies = [
- "futures",
- "parking_lot",
- "pin-project",
- "rustls",
- "rustls-native-certs",
- "serde",
- "socket2",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "chateau"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72e8e04cfaecbdf7df3b4673c7e49b9781257451c7231a8c40272f46ac8260d9"
@@ -232,6 +211,7 @@ dependencies = [
  "pin-project",
  "rustls",
  "rustls-native-certs",
+ "serde",
  "socket2",
  "thiserror",
  "tokio",
@@ -701,7 +681,7 @@ checksum = "0e071d501ed8b2110a11ab655c9a171d6f15153769090f2131108fa0805086a6"
 dependencies = [
  "bytes",
  "camino",
- "chateau 0.5.0",
+ "chateau",
  "futures-core",
  "futures-util",
  "http",
@@ -1901,7 +1881,7 @@ dependencies = [
  "bb8",
  "bytes",
  "camino",
- "chateau 0.4.2",
+ "chateau",
  "chrono",
  "clap",
  "data-encoding",
@@ -1945,7 +1925,7 @@ dependencies = [
  "aws-lc-rs",
  "bitflags",
  "bytes",
- "chateau 0.4.2",
+ "chateau",
  "chrono",
  "data-encoding",
  "enum-as-inner",
