@@ -15,6 +15,7 @@ use super::{Record, SqlName, ZoneID, rr_set::RecordSet};
 ///
 /// This type exists to provide a canonical form to write to a database.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub enum ZoneType {
     /// This is a primary nameserver, and holds the zone files of record.
     Primary = 1,
@@ -60,15 +61,110 @@ impl FromSql for ZoneType {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub enum ZoneStatus {
+    /// This zone is secondary or externally populated
+    #[default]
+    External = 0,
+
+    /// This zone is active and available via DNS
+    Active = 1,
+
+    /// This zone is inactive, and not made available via DNS
+    Inactive = 2,
+}
+
+impl ZoneStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, ZoneStatus::Active | ZoneStatus::External)
+    }
+}
+
+impl FromSql for ZoneStatus {
+    fn column_result(value: rusqlite::types::ValueRef) -> rusqlite::types::FromSqlResult<Self> {
+        match value {
+            rusqlite::types::ValueRef::Integer(0) | rusqlite::types::ValueRef::Null => {
+                Ok(ZoneStatus::External)
+            }
+            rusqlite::types::ValueRef::Integer(1) => Ok(ZoneStatus::Active),
+            rusqlite::types::ValueRef::Integer(2) => Ok(ZoneStatus::Inactive),
+            rusqlite::types::ValueRef::Integer(i) => {
+                Err(rusqlite::types::FromSqlError::OutOfRange(i))
+            }
+            _ => Err(rusqlite::types::FromSqlError::InvalidType),
+        }
+    }
+}
+
+impl ToSql for ZoneStatus {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        match self {
+            ZoneStatus::Active => Ok(rusqlite::types::ToSqlOutput::Owned(
+                rusqlite::types::Value::Integer(1),
+            )),
+            ZoneStatus::Inactive => Ok(rusqlite::types::ToSqlOutput::Owned(
+                rusqlite::types::Value::Integer(2),
+            )),
+            ZoneStatus::External => Ok(rusqlite::types::ToSqlOutput::Owned(
+                rusqlite::types::Value::Integer(0),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct ZoneMeta {
+    pub id: ZoneID,
+    pub status: ZoneStatus,
+}
+
+impl ZoneMeta {
+    pub fn new_for_zone_type(zone_type: ZoneType) -> Self {
+        Self {
+            id: ZoneID::new(),
+            status: match zone_type {
+                ZoneType::Primary | ZoneType::Secondary => ZoneStatus::Active,
+                ZoneType::External => ZoneStatus::External,
+            },
+        }
+    }
+}
+
+impl FromRow for ZoneMeta {
+    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        let id: ZoneID = row.get("id")?;
+        let status: ZoneStatus = row.get("status")?;
+        Ok(Self { id, status })
+    }
+}
+
 /// Represents a DNS Zone/Authority and associated records
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Zone {
-    pub id: ZoneID,
+    /// All the aspects of a Zone that are specific to Walnut
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub meta: ZoneMeta,
+
+    /// The type of zone (Primary, Secondary, External)
     pub zone_type: ZoneType,
+
+    /// The name of the zone (e.g., "example.com.")
     pub name: Name,
+
+    /// The origin of the zone (e.g., "example.com.")
     pub origin: Name,
+
+    /// Whether to allow zone transfers (AXFR)
     pub allow_axfr: bool,
+
+    /// The DNS class of the zone (IN, CH, HS, NONE, ANY, OPT, Unknown)
     pub dns_class: DNSClass,
+
+    /// The set of resource records for this zone
+    #[cfg_attr(feature = "serde", serde(with = "self::serde_records"))]
     pub records: BTreeMap<RrKey, RecordSet>,
 }
 
@@ -99,7 +195,7 @@ impl Zone {
         let origin = name.to_lowercase();
 
         Self {
-            id: ZoneID::new(),
+            meta: ZoneMeta::new_for_zone_type(zone_type),
             zone_type,
             name,
             origin,
@@ -135,7 +231,7 @@ impl Zone {
         let origin = name.to_lowercase();
 
         Self {
-            id: ZoneID::new(),
+            meta: ZoneMeta::new_for_zone_type(zone_type),
             zone_type,
             name,
             origin,
@@ -156,7 +252,18 @@ impl Zone {
     ///
     /// The unique zone identifier
     pub fn id(&self) -> ZoneID {
-        self.id
+        self.meta.id
+    }
+
+    /// Get the status of this zone
+    ///
+    /// Returns the current status of this zone.
+    ///
+    /// # Returns
+    ///
+    /// The zone status
+    pub fn status(&self) -> ZoneStatus {
+        self.meta.status
     }
 
     /// Get the name of this zone
@@ -271,7 +378,8 @@ impl Zone {
 
 impl FromRow for Zone {
     fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
-        let id = row.get("id")?;
+        let meta = ZoneMeta::from_row(row)?;
+
         let name: Name = row.get::<_, SqlName>("name")?.into();
         let zone_type = row.get("zone_type")?;
         let allow_axfr = row.get("allow_axfr")?;
@@ -279,7 +387,7 @@ impl FromRow for Zone {
         let origin = name.to_lowercase();
 
         Ok(Zone {
-            id,
+            meta,
             name,
             origin,
             zone_type,
@@ -335,9 +443,76 @@ impl Zone {
         );
         debug!("zone: {:#?}", records);
 
-        let records = records.into_values().map(Into::into);
+        let records = records.into_values();
         let zone = Zone::from_rrsets(origin, records, zone_type);
+
         Ok(zone)
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_records {
+
+    use std::collections::{BTreeMap, btree_map::Entry};
+
+    use serde::{de, ser::SerializeSeq as _};
+
+    use crate::rr::{Record, RecordSet, RrKey};
+
+    type RecordsData = BTreeMap<RrKey, RecordSet>;
+
+    pub(super) fn serialize<S>(records: &RecordsData, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let len = records.values().fold(0, |acc, set| acc + set.len());
+        let records = records.values().flat_map(|rrset| rrset.signed_records());
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        for record in records {
+            seq.serialize_element(record)?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<RecordsData, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Default)]
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RecordsData;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a sequence of DNS records")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut records = RecordsData::default();
+                while let Some(record) = seq.next_element::<Record>()? {
+                    let key = RrKey::new(record.name().clone(), record.record_type());
+
+                    match records.entry(key) {
+                        Entry::Occupied(mut entry) => {
+                            entry
+                                .get_mut()
+                                .push(record.rdata)
+                                .map_err(de::Error::custom)?;
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(RecordSet::from_record(record.name().clone(), record));
+                        }
+                    }
+                }
+                Ok(records)
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor)
     }
 }
 
@@ -426,5 +601,34 @@ mod tests {
         let zone2 = Zone::empty(name, create_test_soa(), ZoneType::Primary, false);
 
         assert_ne!(zone1.id(), zone2.id());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serialize_zone() {
+        let name = create_test_name();
+        let soa = create_test_soa();
+        let zone = Zone::empty(name, soa, ZoneType::Primary, false);
+        let serialized = serde_json::to_value(&zone).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/test-data/zone.json"
+        )))
+        .unwrap();
+
+        expected
+            .as_object_mut()
+            .unwrap()
+            .insert("id".to_string(), serde_json::json!(zone.id()));
+        // Records only carry a `proof` when DNSSEC is enabled.
+        #[cfg(not(feature = "__dnssec"))]
+        expected["records"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("proof");
+
+        eprintln!("{}", serde_json::to_string_pretty(&zone).unwrap());
+
+        assert_eq!(serialized, expected);
     }
 }

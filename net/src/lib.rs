@@ -63,6 +63,7 @@ pub mod tls {
 
     /// Instantiate a new [`CryptoProvider`] for use with rustls
     #[cfg(feature = "tls-ring")]
+    #[allow(deprecated)]
     pub fn default_provider() -> CryptoProvider {
         crypto::ring::default_provider()
     }

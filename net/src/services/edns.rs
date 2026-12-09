@@ -13,6 +13,8 @@ impl<S> EdnsMiddleware<S> {
         Self { service }
     }
 
+    // The error is the response to send, so it is a whole message.
+    #[allow(clippy::result_large_err)]
     fn handle_edns(&self, request: &Message) -> Result<Option<Edns>, Message> {
         if let Some(req_edns) = request.edns.as_ref() {
             let mut response = Message::query();

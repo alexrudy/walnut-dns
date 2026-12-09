@@ -10,6 +10,7 @@ use super::{SerialNumber, record::Record, ttl::TimeToLive};
 /// The entire record set has a common TTL, and tracks the SOA Serial Number when
 /// it was last updated.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct RecordSet {
     name: Name,
     record_type: RecordType,
@@ -407,17 +408,16 @@ impl RecordSet {
                 if let Some(soa_record) = self.records.first() {
                     match soa_record.rdata() {
                         RData::SOA(existing_soa) => {
-                            if let RData::SOA(new_soa) = record.rdata() {
-                                if SerialNumber::from(new_soa.serial)
+                            if let RData::SOA(new_soa) = record.rdata()
+                                && SerialNumber::from(new_soa.serial)
                                     <= SerialNumber::from(existing_soa.serial)
-                                {
-                                    tracing::debug!(
-                                        "update SOA ignored serial out of date: {:?} <= {:?}",
-                                        new_soa,
-                                        existing_soa
-                                    );
-                                    return Ok(false);
-                                }
+                            {
+                                tracing::debug!(
+                                    "update SOA ignored serial out of date: {:?} <= {:?}",
+                                    new_soa,
+                                    existing_soa
+                                );
+                                return Ok(false);
                             }
                         }
                         _ => unreachable!("Wrong rdata, expected SOA rdata"),

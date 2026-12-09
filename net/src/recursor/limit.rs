@@ -32,9 +32,7 @@ where
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.inner
-            .poll_ready(cx)
-            .map_err(|error| RecursionError::Service(error))
+        self.inner.poll_ready(cx).map_err(RecursionError::Service)
     }
 
     fn call(&mut self, req: R) -> Self::Future {
@@ -114,9 +112,7 @@ where
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.inner
-            .poll_ready(cx)
-            .map_err(|error| LimitError::Service(error))
+        self.inner.poll_ready(cx).map_err(LimitError::Service)
     }
 
     fn call(&mut self, req: R) -> Self::Future {

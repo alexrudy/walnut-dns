@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use walnut_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use walnut_proto::rr::RecordType;
+use walnut_proto::rr::{RecordType, ZoneID};
 
 use crate::authority::edns::lookup_options_for_edns;
 use crate::authority::lookup::{LookupControlFlow, LookupOptions, LookupRecords};
@@ -134,6 +134,22 @@ pub trait CatalogStore<A> {
     ///
     /// Returns an error if the storage backend fails
     async fn remove(&self, name: &Name) -> Result<Option<Vec<A>>, CatalogError>;
+}
+
+/// Trait for directly managing catalogs of DNS zones using a zone ID
+#[async_trait::async_trait]
+pub trait CatalogManager<A> {
+    /// Get a zone by its ID
+    async fn get(&self, id: ZoneID) -> Result<Option<A>, CatalogError>;
+
+    /// Insert a new zone into the catalog
+    async fn insert(&self, zone: &A) -> Result<usize, CatalogError>;
+
+    /// Delete a zone from the catalog
+    async fn delete(&self, id: ZoneID) -> Result<(), CatalogError>;
+
+    /// Returns all zone names in the catalog
+    async fn all(&self) -> Result<Vec<Name>, CatalogError>;
 }
 
 /// DNS Zone Catalog
@@ -579,7 +595,7 @@ where
             .map(|za| za as _)
             .collect::<Vec<&(dyn Search + 'static)>>();
 
-        Ok(lookup(&refs, query).await?)
+        lookup(&refs, query).await
     }
 }
 

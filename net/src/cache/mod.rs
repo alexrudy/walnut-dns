@@ -11,7 +11,6 @@
 //!
 //! - [`DnsCache`] - The core cache implementation trait that stores and retrieves DNS queries
 //! - [`CacheConfig`] - Configuration for TTL bounds per record type
-//! - [`CachedQuery`] - Wrapper for cached DNS query results (successful or NXDOMAIN)
 //! - [`DnsCacheService`] - Tower service layer for transparent caching
 //!
 //! # Usage

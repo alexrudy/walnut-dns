@@ -197,7 +197,7 @@ pub fn create_secure_example() -> DnsSecZone<Zone> {
     let signer = DnssecSigner::new(
         DNSKEY::from_key(&key.to_public_key().unwrap()),
         Arc::new(key),
-        authority.origin().clone().into(),
+        authority.origin().clone(),
         Duration::from_secs(60 * 60 * 24 * 7),
     );
 

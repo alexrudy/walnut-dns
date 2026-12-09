@@ -1256,13 +1256,13 @@ fn read_inner(
     // root: 0000
     loop {
         // this protects against overlapping labels
-        if let Some(max_idx) = max_idx {
-            if decoder.index() >= max_idx {
-                return Err(DecodeError::LabelOverlapsWithOther {
-                    label: name_start,
-                    other: max_idx,
-                });
-            }
+        if let Some(max_idx) = max_idx
+            && decoder.index() >= max_idx
+        {
+            return Err(DecodeError::LabelOverlapsWithOther {
+                label: name_start,
+                other: max_idx,
+            });
         }
 
         state = match state {

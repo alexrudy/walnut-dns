@@ -24,9 +24,9 @@ use std::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::error::*;
-use crate::rr::dns_class::DNSClass;
-use crate::rr::domain::Name;
-use crate::rr::record_type::RecordType;
+use crate::rr::DNSClass;
+use crate::rr::Name;
+use crate::rr::RecordType;
 use crate::serialize::binary::*;
 
 #[cfg(feature = "mdns")]

@@ -1,3 +1,5 @@
+//! Operation and Message Types
+
 pub mod edns;
 pub mod header;
 pub mod message;

@@ -1,7 +1,7 @@
 #!/usr/bin/env just --justfile
 #
 nightly := "nightly-2025-06-20"
-msrv := "1.87"
+msrv := "1.95"
 rust := env("RUSTUP_TOOLCHAIN", "stable")
 feature-set := "dnssec-ring,tls-ring,h2-ring,cli,pool"
 extended-features := "dnssec-ring,tls,tls-ring,h2-ring,cli,pool"

@@ -22,6 +22,7 @@ jobs:
         features:
           - ""
           - pool
+          - walnut-proto/serde
     steps:
       - uses: actions/checkout@v4
 
@@ -98,7 +99,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.87"
+          toolchain: "1.95"
 
       - name: Check MSRV
         run: cargo check --all-features

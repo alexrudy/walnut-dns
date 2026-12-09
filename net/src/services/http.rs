@@ -498,11 +498,11 @@ where
     }
 
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
-        if let Some(verify) = &self.verify {
-            if let Err(error) = verify.verify(&req) {
-                debug!("DNS over HTTPS got an invalid request: {error}");
-                return VerifyDOHFuture::error(error);
-            }
+        if let Some(verify) = &self.verify
+            && let Err(error) = verify.verify(&req)
+        {
+            debug!("DNS over HTTPS got an invalid request: {error}");
+            return VerifyDOHFuture::error(error);
         }
 
         VerifyDOHFuture::future(self.service.call(req))

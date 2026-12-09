@@ -11,6 +11,7 @@ macro_rules! impl_id {
    ) => {
        $(#[$outer])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
         pub struct $name(::uuid::Uuid);
 
         impl Default for $name {

@@ -136,8 +136,10 @@ impl SSHFP {
                 .ok_or_else(|| missing_field::<ParseError>("fingerprint"))?
                 .as_bytes(),
         )?;
-        Some(Self::new(algorithm, fingerprint_type, fingerprint))
-            .filter(|_| tokens.next().is_none())
+        tokens
+            .next()
+            .is_none()
+            .then(|| Self::new(algorithm, fingerprint_type, fingerprint))
             .ok_or(ParseError::Message("too many fields for SSHFP"))
     }
 }

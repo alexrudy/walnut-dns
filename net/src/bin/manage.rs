@@ -11,12 +11,12 @@ use tracing_subscriber::EnvFilter;
 use walnut_dns::{
     SqliteStore, ZoneInfo,
     authority::Records,
-    catalog::CatalogStore as _,
+    catalog::{CatalogManager as _, CatalogStore as _},
     client::nameserver::{ConnectionConfig, Nameserver, NameserverConfig, ProtocolConfig},
     notify::{NotifyConfig, NotifyManager},
 };
 
-use walnut_proto::rr::{DNSClass, Name, RecordSet, RecordType, Zone, ZoneType};
+use walnut_proto::rr::{DNSClass, Name, RecordSet, RecordType, Zone, ZoneType, zone::ZoneStatus};
 
 fn main() -> ExitCode {
     match manage() {
@@ -217,7 +217,8 @@ fn load_zone_to_db(
         let connection = rusqlite::Connection::open(db)?;
         let catalog = SqliteStore::new(connection.into()).await?;
 
-        let zone = Zone::read_from_file(origin.clone(), zone_file, ZoneType::External)?;
+        let mut zone = Zone::read_from_file(origin.clone(), zone_file, ZoneType::External)?;
+        zone.meta.status = ZoneStatus::Active;
         catalog.insert(&zone).await?;
         println!("Zone '{}' loaded successfully", zone.name());
         Ok(())

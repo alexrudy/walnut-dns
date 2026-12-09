@@ -15,7 +15,7 @@ use thiserror::Error;
 use walnut_proto::{
     ProtocolError,
     op::{Message, Query, ResponseCode},
-    rr::{DNSClass, Name, RData, RecordType, record::SectionFlags},
+    rr::{DNSClass, Name, RData, RecordType, SectionFlags},
     serialize::binary::DecodeError,
 };
 
@@ -86,7 +86,7 @@ pub struct QueryMetadata {
     ///   response that involves data obtained via recursion.
     /// ```
     pub authentic_data: bool,
-    /// See [`Metadata::authentic_data`] for more information on the CD bit.
+    /// See [`walnut_proto::op::Metadata::authentic_data`] for more information on the CD bit.
     pub checking_disabled: bool,
     /// ```text
     /// RCODE           Response code - this 4 bit field is set as part of
@@ -188,15 +188,14 @@ impl<'q> Iterator for QueryLookupIter<'q> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(current) = &mut self.current {
-                if let Some(item) = current.next() {
-                    return Some(item);
-                }
+            if let Some(current) = &mut self.current
+                && let Some(item) = current.next()
+            {
+                return Some(item);
             }
-            if let Some(next) = self.queue.pop() {
+            {
+                let next = self.queue.pop()?;
                 self.current = Some(next);
-            } else {
-                return None;
             }
         }
     }
@@ -617,7 +616,7 @@ impl TryFrom<DnsResponse> for QueryLookup {
                 .queries
                 .into_iter()
                 .next()
-                .ok_or_else(|| DecodeError::BadQueryCount(0))?,
+                .ok_or(DecodeError::BadQueryCount(0))?,
             records: QueryLookupSections {
                 answers: message.answers,
                 authorities: message.authorities,
@@ -633,7 +632,7 @@ impl TryFrom<DnsResponse> for QueryLookup {
 ///
 /// Contains the basic information about a cached query without the full record data.
 /// Used as an intermediate type when retrieving entries from the database.
-pub(crate) struct EntryMeta {
+pub struct EntryMeta {
     id: QueryID,
     query: Query,
     metadata: QueryMetadata,
@@ -642,7 +641,7 @@ pub(crate) struct EntryMeta {
 
 impl EntryMeta {
     /// Returns the unique identifier for this query.
-    pub(crate) fn id(&self) -> QueryID {
+    pub fn id(&self) -> QueryID {
         self.id
     }
 
@@ -655,7 +654,7 @@ impl EntryMeta {
     /// # Returns
     ///
     /// A unified `Lookup` that can represent any response type.
-    pub(crate) fn into_lookup(self, records: Vec<Record>) -> QueryLookup {
+    pub fn into_lookup(self, records: Vec<Record>) -> QueryLookup {
         let mut authorities = Vec::new();
         let mut additionals = Vec::new();
         let mut answers = Vec::new();
@@ -874,7 +873,7 @@ mod tests {
         let lookup = QueryLookup::new(
             id,
             query.clone(),
-            vec![record.into()],
+            vec![record],
             ResponseCode::NoError,
             valid_until,
         );

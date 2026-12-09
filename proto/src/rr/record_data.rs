@@ -61,6 +61,7 @@ use crate::{
 /// ```
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[derive(Debug, PartialEq, Clone, Eq, Hash, EnumAsInner)]
+#[cfg_attr(feature = "serde", serde(tag = "type", content = "data"))]
 #[non_exhaustive]
 pub enum RData {
     /// ```text

@@ -222,11 +222,11 @@ where
     M: DnsMessage,
 {
     fn header(&self) -> &Metadata {
-        M::header(&*self)
+        M::header(self)
     }
 
     fn extensions(&self) -> Option<&Edns> {
-        M::extensions(&*self)
+        M::extensions(self)
     }
 }
 

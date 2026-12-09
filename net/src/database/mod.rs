@@ -2,19 +2,18 @@
 
 use std::{
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use camino::Utf8PathBuf;
 use monarch_db::{MonarchDB, StaticMonarchConfiguration};
+use parking_lot::Mutex;
 use serde::Deserialize;
 
 #[cfg(feature = "__dnssec")]
 pub use self::dnssec::{DnsKey, DnsSecStore};
 use self::journal::SqliteJournal;
-use self::record::RecordPersistence;
-use self::zone::ZonePersistence;
-use crate::catalog::{CatalogError, CatalogStore};
+use crate::catalog::{CatalogError, CatalogManager, CatalogStore};
 use walnut_proto::rr::{Name, Zone, ZoneID};
 
 pub mod cache;
@@ -33,11 +32,13 @@ pub type Result<T, E = Error> = ::std::result::Result<T, E>;
 mod pool;
 
 #[cfg(feature = "pool")]
-pub use pool::RusqliteConnectionManager;
+pub use pool::{RusqliteConnectionManager, new};
 
 pub(crate) mod query;
 pub(crate) mod record;
 pub(crate) mod zone;
+pub use self::record::RecordPersistence;
+pub use self::zone::ZonePersistence;
 pub use walnut_proto::serialize::sqlite::FromRow;
 
 pub(crate) const MONARCH: StaticMonarchConfiguration<1> = StaticMonarchConfiguration {
@@ -85,18 +86,35 @@ impl ConnectionManager {
         match &self.inner {
             #[cfg(feature = "pool")]
             InnerConnectionManager::Pool(pool) => pool.get().await.map(Connection::pool),
-            InnerConnectionManager::Single(locked) => Ok(Connection::single(
-                locked.lock().expect("connection mutex poisoned"),
-            )),
+            InnerConnectionManager::Single(locked) => Ok(Connection::single(locked.lock())),
+        }
+    }
+
+    pub async fn get_owned(&self) -> Result<Connection<'static>> {
+        match &self.inner {
+            #[cfg(feature = "pool")]
+            InnerConnectionManager::Pool(pool) => pool.get_owned().await.map(Connection::pool),
+            InnerConnectionManager::Single(locked) => Ok(Connection::owned(locked.lock_arc())),
         }
     }
 }
 
-#[derive(Debug)]
 enum InnerConnection<'c> {
     #[cfg(feature = "pool")]
     Pool(bb8::PooledConnection<'c, self::pool::RusqliteConnectionManager>),
-    Single(std::sync::MutexGuard<'c, rusqlite::Connection>),
+    Single(parking_lot::MutexGuard<'c, rusqlite::Connection>),
+    Owned(parking_lot::ArcMutexGuard<parking_lot::RawMutex, rusqlite::Connection>),
+}
+
+impl<'c> std::fmt::Debug for InnerConnection<'c> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(feature = "pool")]
+            InnerConnection::Pool(pool) => write!(f, "Pool({:?})", pool),
+            InnerConnection::Single(locked) => write!(f, "Single({:?})", locked),
+            InnerConnection::Owned(locked) => write!(f, "Owned({:?})", locked.deref()),
+        }
+    }
 }
 
 /// A unified connection which is either derived from a
@@ -114,9 +132,17 @@ impl<'c> Connection<'c> {
         }
     }
 
-    fn single(single: std::sync::MutexGuard<'c, rusqlite::Connection>) -> Self {
+    fn single(single: parking_lot::MutexGuard<'c, rusqlite::Connection>) -> Self {
         Self {
             inner: InnerConnection::Single(single),
+        }
+    }
+
+    fn owned(
+        owned: parking_lot::ArcMutexGuard<parking_lot::RawMutex, rusqlite::Connection>,
+    ) -> Self {
+        Self {
+            inner: InnerConnection::Owned(owned),
         }
     }
 }
@@ -129,6 +155,7 @@ impl<'c> Deref for Connection<'c> {
             #[cfg(feature = "pool")]
             InnerConnection::Pool(pool) => pool,
             InnerConnection::Single(single) => single,
+            InnerConnection::Owned(owned) => owned.deref(),
         }
     }
 }
@@ -139,6 +166,7 @@ impl<'c> DerefMut for Connection<'c> {
             #[cfg(feature = "pool")]
             InnerConnection::Pool(pool) => pool,
             InnerConnection::Single(single) => single,
+            InnerConnection::Owned(owned) => owned.deref_mut(),
         }
     }
 }
@@ -232,7 +260,7 @@ impl SqliteStore {
             }
             #[cfg(feature = "pool")]
             {
-                self::pool::pool(
+                self::pool::new(
                     path,
                     std::time::Duration::from_millis(config.busy_timeout.unwrap_or(0)),
                 )
@@ -307,7 +335,74 @@ impl SqliteStore {
     pub async fn connection(&self) -> Result<Connection<'_>, CatalogError> {
         self.manager.get().await.map_err(Into::into)
     }
+}
 
+#[async_trait::async_trait]
+impl CatalogStore<Zone> for SqliteStore {
+    #[tracing::instrument(skip_all, fields(%origin), level = "debug")]
+    async fn find(&self, origin: &Name) -> Result<Option<Vec<Zone>>, CatalogError> {
+        let mut conn = self.manager.get().await?;
+        crate::block_in_place(|| {
+            let tx = conn.transaction()?;
+            let zx = ZonePersistence::active(&tx);
+            let zones = zx.find(origin)?;
+            tx.commit()?;
+            tracing::debug!(
+                "found {n} zones",
+                n = zones.as_ref().map(|z| z.len()).unwrap_or_default()
+            );
+            Ok(zones)
+        })
+    }
+
+    #[tracing::instrument(skip_all, fields(zone=%name), level = "debug")]
+    async fn upsert(&self, name: Name, zones: &[&Zone]) -> Result<(), CatalogError> {
+        let mut conn = self.manager.get().await?;
+        crate::block_in_place(|| {
+            let tx = conn.transaction()?;
+            let zx = ZonePersistence::active(&tx);
+
+            // First clear existing name
+            zx.clear(&name)?;
+            let mut n = 0;
+            for zone in zones {
+                n += zx.upsert(zone)?;
+            }
+            tx.commit()?;
+            tracing::debug!("upsert {n} zones");
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip_all, level = "debug")]
+    async fn list(&self, name: &Name) -> Result<Vec<Name>, CatalogError> {
+        let conn = self.manager.get().await?;
+        tracing::trace!("List records for {name}");
+        crate::block_in_place(|| {
+            let zx = ZonePersistence::active(&conn);
+            let names = zx.list(name)?;
+            tracing::debug!("list {n} zones", n = names.len());
+            Ok(names)
+        })
+    }
+
+    #[tracing::instrument(skip_all, fields(zone=%name), level = "debug")]
+    async fn remove(&self, name: &Name) -> Result<Option<Vec<Zone>>, CatalogError> {
+        let mut conn = self.manager.get().await?;
+        crate::block_in_place(|| {
+            let tx = conn.transaction()?;
+            let zx = ZonePersistence::active(&tx);
+            let zones = zx.find(name)?;
+            let n = zx.clear(name)?;
+            tracing::debug!("removed {n} zones");
+            tx.commit()?;
+            Ok(zones)
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CatalogManager<Zone> for SqliteStore {
     /// Get a zone by its unique identifier
     ///
     /// Retrieves a complete zone (including all its records) from the database
@@ -325,14 +420,44 @@ impl SqliteStore {
     ///
     /// Returns an error if the zone is not found or cannot be loaded
     #[tracing::instrument(skip_all, fields(zone=%id), level = "debug")]
-    pub async fn get(&self, id: ZoneID) -> Result<Zone, CatalogError> {
+    async fn get(&self, id: ZoneID) -> Result<Option<Zone>, CatalogError> {
+        let mut conn = self.manager.get().await?;
+        crate::block_in_place(|| {
+            let tx = conn.transaction()?;
+            let zx: ZonePersistence<'_> = ZonePersistence::new(&tx);
+            let zone = zx.get(id)?;
+            tx.commit()?;
+            Ok(zone)
+        })
+        .map(Some)
+    }
+
+    /// Insert or update a zone and all its records
+    ///
+    /// Stores a zone and all its records in the database. If the zone already
+    /// exists, it will be updated with the new data.
+    ///
+    /// # Arguments
+    ///
+    /// * `zone` - The zone to insert or update
+    ///
+    /// # Returns
+    ///
+    /// The number of zones affected (typically 1)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the zone cannot be stored
+    #[tracing::instrument(skip_all, fields(zone=%zone.name()), level = "debug")]
+    async fn insert(&self, zone: &Zone) -> Result<usize, CatalogError> {
         let mut conn = self.manager.get().await?;
         crate::block_in_place(|| {
             let tx = conn.transaction()?;
             let zx = ZonePersistence::new(&tx);
-            let zone = zx.get(id)?;
+            let n = zx.upsert(zone)?;
             tx.commit()?;
-            Ok(zone)
+            tracing::debug!("insert {n} zones");
+            Ok(n)
         })
     }
 
@@ -353,7 +478,7 @@ impl SqliteStore {
     ///
     /// Returns an error if the zone cannot be deleted
     #[tracing::instrument(skip_all, fields(zone=%id), level = "debug")]
-    pub async fn delete(&self, id: ZoneID) -> Result<(), CatalogError> {
+    async fn delete(&self, id: ZoneID) -> Result<(), CatalogError> {
         let mut conn = self.manager.get().await?;
         crate::block_in_place(|| {
             let tx = conn.transaction()?;
@@ -365,96 +490,16 @@ impl SqliteStore {
         })
     }
 
-    /// Insert or update a zone and all its records
-    ///
-    /// Stores a zone and all its records in the database. If the zone already
-    /// exists, it will be updated with the new data.
-    ///
-    /// # Arguments
-    ///
-    /// * `zone` - The zone to insert or update
-    ///
-    /// # Returns
-    ///
-    /// The number of zones affected (typically 1)
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the zone cannot be stored
-    #[tracing::instrument(skip_all, fields(zone=%zone.name()), level = "debug")]
-    pub async fn insert(&self, zone: &Zone) -> Result<usize, CatalogError> {
+    /// Returns all zone names in the database
+    #[tracing::instrument(skip_all, level = "trace")]
+    async fn all(&self) -> Result<Vec<Name>, CatalogError> {
         let mut conn = self.manager.get().await?;
         crate::block_in_place(|| {
             let tx = conn.transaction()?;
             let zx = ZonePersistence::new(&tx);
-            let n = zx.upsert(zone)?;
+            let names = zx.all()?;
             tx.commit()?;
-            tracing::debug!("insert {n} zones");
-            Ok(n)
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl CatalogStore<Zone> for SqliteStore {
-    #[tracing::instrument(skip_all, fields(%origin), level = "debug")]
-    async fn find(&self, origin: &Name) -> Result<Option<Vec<Zone>>, CatalogError> {
-        let mut conn = self.manager.get().await?;
-        crate::block_in_place(|| {
-            let tx = conn.transaction()?;
-            let zx = ZonePersistence::new(&tx);
-            let zones = zx.find(origin)?;
-            tx.commit()?;
-            tracing::debug!(
-                "found {n} zones",
-                n = zones.as_ref().map(|z| z.len()).unwrap_or_default()
-            );
-            Ok(zones)
-        })
-    }
-
-    #[tracing::instrument(skip_all, fields(zone=%name), level = "debug")]
-    async fn upsert(&self, name: Name, zones: &[&Zone]) -> Result<(), CatalogError> {
-        let mut conn = self.manager.get().await?;
-        crate::block_in_place(|| {
-            let tx = conn.transaction()?;
-            let zx = ZonePersistence::new(&tx);
-
-            // First clear existing name
-            zx.clear(&name)?;
-            let mut n = 0;
-            for zone in zones {
-                n += zx.upsert(zone)?;
-            }
-            tx.commit()?;
-            tracing::debug!("upsert {n} zones");
-            Ok(())
-        })
-    }
-
-    #[tracing::instrument(skip_all, level = "debug")]
-    async fn list(&self, name: &Name) -> Result<Vec<Name>, CatalogError> {
-        let conn = self.manager.get().await?;
-        tracing::trace!("List records for {name}");
-        crate::block_in_place(|| {
-            let zx = ZonePersistence::new(&conn);
-            let names = zx.list(name)?;
-            tracing::debug!("list {n} zones", n = names.len());
             Ok(names)
-        })
-    }
-
-    #[tracing::instrument(skip_all, fields(zone=%name), level = "debug")]
-    async fn remove(&self, name: &Name) -> Result<Option<Vec<Zone>>, CatalogError> {
-        let mut conn = self.manager.get().await?;
-        crate::block_in_place(|| {
-            let tx = conn.transaction()?;
-            let zx = ZonePersistence::new(&tx);
-            let zones = zx.find(name)?;
-            let n = zx.clear(name)?;
-            tracing::debug!("removed {n} zones");
-            tx.commit()?;
-            Ok(zones)
         })
     }
 }
@@ -655,7 +700,7 @@ mod tests {
         assert!(result.is_ok());
 
         // Get zone back
-        let retrieved_zone = catalog.get(zone_id).await.unwrap();
+        let retrieved_zone = catalog.get(zone_id).await.unwrap().unwrap();
         assert_eq!(retrieved_zone.id(), zone_id);
         assert_eq!(retrieved_zone.name(), &expected_name);
         assert_eq!(retrieved_zone.zone_type(), expected_type);
@@ -811,7 +856,7 @@ mod tests {
         catalog.insert(&zone).await.unwrap();
 
         // Retrieve zone and verify records
-        let retrieved_zone = catalog.get(zone_id).await.unwrap();
+        let retrieved_zone = catalog.get(zone_id).await.unwrap().unwrap();
         assert_eq!(retrieved_zone.records().count(), 2); // SOA + A record
 
         // Verify A record exists
@@ -865,14 +910,14 @@ mod tests {
         catalog.insert(&zone).await.unwrap();
 
         // Retrieve zone and add same record with serial 2 (simulating an update)
-        let mut retrieved_zone = catalog.get(zone_id).await.unwrap();
+        let mut retrieved_zone = catalog.get(zone_id).await.unwrap().unwrap();
         retrieved_zone
             .upsert(a_record, SerialNumber::from(2))
             .unwrap();
         catalog.insert(&retrieved_zone).await.unwrap();
 
         // Retrieve and verify the zone was updated
-        let final_zone = catalog.get(zone_id).await.unwrap();
+        let final_zone = catalog.get(zone_id).await.unwrap().unwrap();
         assert_eq!(final_zone.records().count(), 2); // SOA + A record (not duplicated)
     }
 

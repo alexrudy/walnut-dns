@@ -484,7 +484,7 @@ where
                     }
                     Some((name, vec)) => {
                         // names aren't equal, create the NSEC record
-                        let rdata = NSEC::new_cover_self(key.name.clone().into(), mem::take(vec));
+                        let rdata = NSEC::new_cover_self(key.name.clone(), mem::take(vec));
                         let record = Record::from_rdata(name.clone(), ttl, rdata);
                         records.push(record.into_record_rdata());
 
@@ -565,11 +565,11 @@ where
                 continue;
             }
             if key.record_type == RecordType::NS && &key.name != self.zone.origin() {
-                delegation_points.insert(key.name.clone().into());
+                delegation_points.insert(key.name.clone());
             }
 
             // Store the type of the current record under its domain name
-            match record_types.entry(key.name.clone().into()) {
+            match record_types.entry(key.name.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let (rtypes, exists): &mut (HashSet<RecordType>, bool) = entry.get_mut();
                     rtypes.insert(key.record_type);
