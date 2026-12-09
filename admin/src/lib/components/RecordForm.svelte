@@ -47,40 +47,40 @@
 
 <form onsubmit={submit} class="flex flex-wrap items-end gap-3 font-sans">
 	<label>
-		<span class="block text-xs text-gray-500">Name</span>
+		<span class="block text-xs text-gray-500 dark:text-gray-400">Name</span>
 		<input
 			bind:value={draft.name}
 			required
 			placeholder="www or @"
-			class="w-48 rounded-md border-gray-300 font-mono text-sm"
+			class="w-48 rounded-md border-gray-300 font-mono text-sm dark:border-gray-700"
 		/>
 	</label>
 	<label>
-		<span class="block text-xs text-gray-500">Type</span>
-		<select bind:value={draft.type} class="rounded-md border-gray-300 text-sm">
+		<span class="block text-xs text-gray-500 dark:text-gray-400">Type</span>
+		<select bind:value={draft.type} class="rounded-md border-gray-300 text-sm dark:border-gray-700">
 			{#each types as type (type)}
 				<option>{type}</option>
 			{/each}
 		</select>
 	</label>
 	<label>
-		<span class="block text-xs text-gray-500">TTL</span>
+		<span class="block text-xs text-gray-500 dark:text-gray-400">TTL</span>
 		<input
 			type="number"
 			bind:value={draft.ttl}
 			required
 			min="0"
 			max="2147483647"
-			class="w-28 rounded-md border-gray-300 text-sm"
+			class="w-28 rounded-md border-gray-300 text-sm dark:border-gray-700"
 		/>
 	</label>
 	<label class="min-w-64 flex-1">
-		<span class="block text-xs text-gray-500">Data</span>
+		<span class="block text-xs text-gray-500 dark:text-gray-400">Data</span>
 		<input
 			bind:value={draft.data}
 			required
 			placeholder={examples[draft.type]}
-			class="w-full rounded-md border-gray-300 font-mono text-sm"
+			class="w-full rounded-md border-gray-300 font-mono text-sm dark:border-gray-700"
 		/>
 	</label>
 	<button
@@ -93,7 +93,7 @@
 	<button
 		type="button"
 		onclick={oncancel}
-		class="rounded-md border border-gray-300 px-3 py-2 text-sm font-medium hover:bg-gray-50"
+		class="rounded-md border border-gray-300 px-3 py-2 text-sm font-medium hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800"
 	>
 		Cancel
 	</button>

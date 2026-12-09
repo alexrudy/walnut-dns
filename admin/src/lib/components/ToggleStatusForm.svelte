@@ -31,12 +31,12 @@
 		<button
 			type="submit"
 			disabled={pending}
-			class="rounded-md border border-gray-300 px-3 py-1 text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
+			class="rounded-md border border-gray-300 px-3 py-1 text-sm font-medium hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:hover:bg-gray-800"
 		>
 			{status === 'Active' ? 'Deactivate' : 'Activate'}
 		</button>
 		{#if message}
-			<p role="alert" class="mt-1 text-xs text-red-700">{message}</p>
+			<p role="alert" class="mt-1 text-xs text-red-700 dark:text-red-400">{message}</p>
 		{/if}
 	</form>
 {/if}

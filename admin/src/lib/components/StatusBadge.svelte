@@ -4,9 +4,9 @@
 	let { status }: { status: ZoneStatus } = $props();
 
 	const styles: Record<ZoneStatus, string> = {
-		Active: 'bg-green-100 text-green-800',
-		Inactive: 'bg-gray-200 text-gray-700',
-		External: 'bg-blue-100 text-blue-800'
+		Active: 'bg-green-100 dark:bg-green-950 text-green-800 dark:text-green-300',
+		Inactive: 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300',
+		External: 'bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300'
 	};
 </script>
 
