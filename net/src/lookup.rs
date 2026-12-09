@@ -6,7 +6,7 @@
 
 use std::{ops::Add, time::Duration};
 
-use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+use jiff::Timestamp;
 use rusqlite::{
     ToSql,
     types::{FromSql, ToSqlOutput, Value},
@@ -419,7 +419,7 @@ impl QueryLookup {
     /// # Returns
     ///
     /// The remaining time-to-live for this cache entry.
-    pub fn ttl(&self, now: DateTime<Utc>) -> TimeToLive {
+    pub fn ttl(&self, now: Timestamp) -> TimeToLive {
         self.valid_until.since(now).into()
     }
 
@@ -709,7 +709,7 @@ impl FromRow for EntryMeta {
 
 /// A timestamp used for cache expiration tracking.
 ///
-/// Wraps a UTC datetime and provides methods for calculating time differences
+/// Wraps a [`Timestamp`] and provides methods for calculating time differences
 /// and working with TTL values. Used throughout the cache system to track
 /// when entries expire.
 ///
@@ -721,7 +721,7 @@ impl FromRow for EntryMeta {
 /// let duration = future.since(now);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CacheTimestamp(DateTime<Utc>);
+pub struct CacheTimestamp(Timestamp);
 
 impl CacheTimestamp {
     /// Calculates the duration between this timestamp and another.
@@ -736,17 +736,14 @@ impl CacheTimestamp {
     ///
     /// # Panics
     ///
-    /// Panics if the time delta is out of range for conversion to `Duration`.
-    pub fn since(&self, other: DateTime<Utc>) -> Duration {
-        self.0
-            .signed_duration_since(other)
-            .to_std()
-            .expect("Time Delta out of range")
+    /// Panics if `other` is later than this timestamp.
+    pub fn since(&self, other: Timestamp) -> Duration {
+        Duration::try_from(self.0.duration_since(other)).expect("Time Delta out of range")
     }
 
     /// Creates a timestamp representing the current time.
     pub fn now() -> Self {
-        CacheTimestamp(Utc::now())
+        CacheTimestamp(Timestamp::now())
     }
 
     /// Checks if this timestamp represents an expired cache entry.
@@ -758,12 +755,12 @@ impl CacheTimestamp {
     /// # Returns
     ///
     /// `true` if this timestamp is in the past relative to `now`.
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
         self.0 <= now
     }
 
     /// Returns the underlying UTC timestamp.
-    pub fn as_utc(&self) -> DateTime<Utc> {
+    pub fn as_utc(&self) -> Timestamp {
         self.0
     }
 }
@@ -772,16 +769,12 @@ impl Add<TimeToLive> for CacheTimestamp {
     type Output = CacheTimestamp;
 
     fn add(self, rhs: TimeToLive) -> Self::Output {
-        CacheTimestamp(
-            self.0
-                .checked_add_signed(TimeDelta::seconds(rhs.into()))
-                .unwrap(),
-        )
+        CacheTimestamp(self.0 + Duration::from(rhs))
     }
 }
 
-impl From<DateTime<Utc>> for CacheTimestamp {
-    fn from(value: DateTime<Utc>) -> Self {
+impl From<Timestamp> for CacheTimestamp {
+    fn from(value: Timestamp) -> Self {
         CacheTimestamp(value)
     }
 }
@@ -794,19 +787,16 @@ pub struct NotATimestamp;
 impl FromSql for CacheTimestamp {
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
         i64::column_result(value).and_then(|timestamp| {
-            Utc.timestamp_millis_opt(timestamp)
-                .earliest()
+            Timestamp::from_millisecond(timestamp)
                 .map(CacheTimestamp)
-                .ok_or_else(|| rusqlite::types::FromSqlError::Other(NotATimestamp.into()))
+                .map_err(|_| rusqlite::types::FromSqlError::Other(NotATimestamp.into()))
         })
     }
 }
 
 impl ToSql for CacheTimestamp {
     fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Owned(Value::Integer(
-            self.0.timestamp_millis(),
-        )))
+        Ok(ToSqlOutput::Owned(Value::Integer(self.0.as_millisecond())))
     }
 }
 
@@ -826,8 +816,8 @@ mod tests {
 
     #[test]
     fn test_cache_timestamp_since() {
-        let now = Utc::now();
-        let future = now + chrono::Duration::seconds(300);
+        let now = Timestamp::now();
+        let future = now + jiff::SignedDuration::from_secs(300);
         let ts = CacheTimestamp::from(future);
         let duration = ts.since(now);
         assert_eq!(duration, Duration::from_secs(300));
@@ -843,9 +833,9 @@ mod tests {
 
     #[test]
     fn test_cache_timestamp_is_expired() {
-        let now = Utc::now();
-        let past = CacheTimestamp::from(now - chrono::Duration::seconds(300));
-        let future = CacheTimestamp::from(now + chrono::Duration::seconds(300));
+        let now = Timestamp::now();
+        let past = CacheTimestamp::from(now - jiff::SignedDuration::from_secs(300));
+        let future = CacheTimestamp::from(now + jiff::SignedDuration::from_secs(300));
 
         assert!(past.is_expired(now));
         assert!(!future.is_expired(now));
@@ -854,7 +844,7 @@ mod tests {
 
     #[test]
     fn test_cache_timestamp_as_utc() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let timestamp = CacheTimestamp::from(now);
         assert_eq!(timestamp.as_utc(), now);
     }
@@ -920,8 +910,8 @@ mod tests {
 
     #[test]
     fn test_lookup_ttl_calculation() {
-        let now = Utc::now();
-        let future = now + chrono::Duration::seconds(300);
+        let now = Timestamp::now();
+        let future = now + jiff::SignedDuration::from_secs(300);
         let lookup = QueryLookup::new(
             QueryID::new(),
             Query::query(Name::from_str("example.com.").unwrap(), RecordType::A),

@@ -36,7 +36,7 @@ pub use self::rr_key::RrKey;
 pub use self::rr_set::RecordSetIter;
 pub use self::rr_set::{Mismatch, RecordSet};
 pub use self::sequence::SerialNumber;
-pub use self::sql::{NameExt, SqlName};
+pub use self::sql::{NameExt, SqlName, SqlTimestamp};
 #[cfg(feature = "__dnssec")]
 pub use self::tsig::{TSigVerifier, TSigner};
 pub use self::ttl::TimeToLive;

@@ -1,4 +1,5 @@
 use crate::{rr::Name, serialize::text::ParseError};
+use jiff::Timestamp;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Value, ValueRef};
 use std::{ops::Deref, str};
 
@@ -76,6 +77,41 @@ impl NameExt for Name {
             .split_once('@')
             .ok_or_else(|| ParseError::MissingToken("@".into()))?;
         Name::from_utf8(format!("{}.{domain}", local_part.replace(".", r"\."))).map_err(Into::into)
+    }
+}
+
+/// A [`Timestamp`] stored in SQLite as RFC 3339 text.
+///
+/// `rusqlite` only provides conversions for `jiff` 0.2, so this wrapper
+/// provides them for the version of `jiff` used here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlTimestamp(Timestamp);
+
+impl From<Timestamp> for SqlTimestamp {
+    fn from(timestamp: Timestamp) -> Self {
+        SqlTimestamp(timestamp)
+    }
+}
+
+impl From<SqlTimestamp> for Timestamp {
+    fn from(wrapper: SqlTimestamp) -> Self {
+        wrapper.0
+    }
+}
+
+impl ToSql for SqlTimestamp {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'static>> {
+        Ok(ToSqlOutput::Owned(Value::Text(self.0.to_string())))
+    }
+}
+
+impl FromSql for SqlTimestamp {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        value
+            .as_str()?
+            .parse()
+            .map(SqlTimestamp)
+            .map_err(FromSqlError::other)
     }
 }
 
@@ -161,5 +197,28 @@ mod tests {
 
         assert_eq!(sql_name1, sql_name2);
         assert_eq!(sql_name1.to_utf8(), sql_name2.to_utf8());
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn reads_space_separated_offset_format() {
+        // The format of rows written by earlier versions, which used `chrono`.
+        let value = ValueRef::Text(b"2025-03-04 05:06:07.123456+00:00");
+        let timestamp = Timestamp::from(SqlTimestamp::column_result(value).unwrap());
+        assert_eq!(timestamp.as_microsecond(), 1_741_064_767_123_456);
+    }
+
+    #[test]
+    fn round_trips_through_sqlite() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let original = SqlTimestamp::from(Timestamp::now());
+        let loaded: SqlTimestamp = connection
+            .query_row("SELECT ?1", [original], |row| row.get(0))
+            .unwrap();
+        assert_eq!(loaded, original);
     }
 }

@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 #[cfg(feature = "__dnssec")]
-use chrono::Utc;
+use jiff::Timestamp;
 #[cfg(feature = "__dnssec")]
 use walnut_dns::messages::server::Decoded;
 use walnut_proto::op::Query;
@@ -221,7 +221,7 @@ async fn test_authorize() {
     let message = Decoded::<Message>::from_bytes(&bytes).unwrap();
 
     assert_eq!(
-        authority.authorize(&message, Utc::now()).await.0,
+        authority.authorize(&message, Timestamp::now()).await.0,
         Err(ResponseCode::Refused)
     );
 

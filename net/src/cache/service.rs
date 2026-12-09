@@ -5,8 +5,8 @@
 
 use std::task::{Context, Poll};
 
-use chrono::Utc;
 use futures::future::BoxFuture;
+use jiff::Timestamp;
 use walnut_proto::op::{Message, ResponseCode};
 
 use super::{BoxError, DnsCache};
@@ -96,7 +96,7 @@ where
     /// Only caches responses that have either successful (NoError) answers
     /// or negative (NXDomain) responses.
     async fn cache_response(cache: &C, response: &DnsResponse) -> Result<(), DnsClientError> {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         match response.response_code {
             ResponseCode::NoError | ResponseCode::NXDomain => {
@@ -157,7 +157,7 @@ where
                 .get(
                     //TODO: A better way to handle multiple queries in messages?
                     req.queries.first().expect("no query in DnsRequest").clone(),
-                    Utc::now(),
+                    Timestamp::now(),
                 )
                 .await
             {

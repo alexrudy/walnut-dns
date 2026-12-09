@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use rusqlite::types::{FromSql, ToSql};
 
@@ -64,8 +64,8 @@ impl TimeToLive {
     /// # Returns
     ///
     /// The expiration timestamp
-    pub fn deadline(&self) -> chrono::DateTime<Utc> {
-        Utc::now() + Duration::from(*self)
+    pub fn deadline(&self) -> Timestamp {
+        Timestamp::now() + Duration::from(*self)
     }
 }
 
@@ -189,12 +189,12 @@ mod tests {
     fn test_ttl_deadline() {
         let ttl = TimeToLive::from(3600); // 1 hour
         let deadline = ttl.deadline();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Deadline should be roughly 1 hour from now (within a few seconds for test execution time)
-        let diff = deadline - now;
-        assert!(diff.num_seconds() >= 3590); // At least 59:50
-        assert!(diff.num_seconds() <= 3610); // At most 60:10
+        let diff = deadline.duration_since(now);
+        assert!(diff.as_secs() >= 3590); // At least 59:50
+        assert!(diff.as_secs() <= 3610); // At most 60:10
     }
 
     #[test]
@@ -214,12 +214,12 @@ mod tests {
     fn test_ttl_zero_deadline() {
         let ttl = TimeToLive::ZERO;
         let deadline = ttl.deadline();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Zero TTL should have deadline very close to now
-        let diff = deadline - now;
-        assert!(diff.num_seconds() >= -10);
-        assert!(diff.num_seconds() <= 10);
+        let diff = deadline.duration_since(now);
+        assert!(diff.as_secs() >= -10);
+        assert!(diff.as_secs() <= 10);
     }
 
     #[test]

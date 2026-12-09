@@ -9,7 +9,7 @@
 use core::fmt;
 use std::vec::Vec;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -406,8 +406,8 @@ impl SigInput {
     /// Create a new `SigInput` from the given input parameters.
     pub fn from_rrset(
         rr_set: &RecordSet,
-        expiration: DateTime<Utc>,
-        inception: DateTime<Utc>,
+        expiration: Timestamp,
+        inception: Timestamp,
         signer: &DnssecSigner,
     ) -> Result<Self, ProtocolError> {
         Ok(Self {
@@ -415,8 +415,8 @@ impl SigInput {
             algorithm: signer.key().algorithm(),
             num_labels: rr_set.name().num_labels(),
             original_ttl: rr_set.ttl().into(),
-            sig_expiration: SerialNumber(expiration.timestamp() as u32),
-            sig_inception: SerialNumber(inception.timestamp() as u32),
+            sig_expiration: SerialNumber(expiration.as_second() as u32),
+            sig_inception: SerialNumber(inception.as_second() as u32),
             key_tag: signer.calculate_key_tag()?,
             signer_name: signer.signer_name().clone(),
         })
