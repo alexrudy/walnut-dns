@@ -25,6 +25,7 @@ use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use walnut_proto::op::{Query, ResponseCode};
+use walnut_proto::rr::rdata::HINFO;
 use walnut_proto::rr::{DNSClass, Name, RData, RecordType, RrKey};
 
 use crate::catalog::CatalogError;
@@ -46,7 +47,7 @@ pub use self::dnssec::NxProofKind;
 #[cfg(feature = "__dnssec")]
 pub use self::dnssec::{DnsSecZone, DnsSecZoneError};
 pub use self::error::LookupError;
-pub use self::lookup::{LookupControlFlow, LookupOptions, LookupRecords};
+pub use self::lookup::{AnyPolicy, LookupControlFlow, LookupOptions, LookupRecords};
 
 pub(crate) type LookupChain<L, E = LookupError> =
     (LookupControlFlow<L, E>, Option<Vec<Arc<RecordSet>>>);
@@ -404,30 +405,14 @@ pub trait Search: Lookup + Sync {
             }
             RecordType::AXFR => {
                 tracing::trace!("AXFR requested for zone {}", self.name());
-                use LookupControlFlow::Continue;
-                let soa = if let Continue(Ok(res)) =
-                    Lookup::soa_secure(self, lookup_options.clone()).await
-                {
-                    res.unwrap_record()
-                } else {
-                    None
-                };
-
-                let records = if let Continue(Ok(res)) =
-                    Lookup::lookup(self, lookup_name, record_type, lookup_options.clone()).await
-                {
-                    res.unwrap_records()
-                } else {
-                    None
-                };
-
-                LookupControlFlow::Continue(Ok(LookupRecords::axfr(
-                    soa.unwrap_or_else(|| {
-                        Arc::new(RecordSet::new(self.name().clone(), RecordType::SOA))
-                    }),
-                    records.unwrap_or_default(),
-                    lookup_options,
-                )))
+                // RFC 5936 section 2.2.1: a transfer is only valid for the apex of a zone.
+                if lookup_name != ZoneInfo::origin(self) {
+                    tracing::trace!("AXFR requested for {lookup_name}, which is not a zone apex");
+                    return LookupControlFlow::Continue(Err(LookupError::from(
+                        ResponseCode::NotAuth,
+                    )));
+                }
+                Lookup::lookup(self, lookup_name, record_type, lookup_options).await
             }
             _ => {
                 tracing::trace!(lookup=%lookup_name, "{record_type} requested for zone {}", self.name());
@@ -567,8 +552,10 @@ where
         query_type: RecordType,
         lookup_options: LookupOptions,
     ) -> LookupControlFlow<LookupRecords> {
-        let (result, additionals) = if matches!(query_type, RecordType::AXFR | RecordType::ANY) {
-            self.lookup_any(name, query_type, lookup_options).await
+        let (result, additionals) = if query_type == RecordType::AXFR {
+            self.lookup_axfr(lookup_options).await
+        } else if query_type == RecordType::ANY {
+            self.lookup_any(name, lookup_options)
         } else {
             let answer = self.lookup_records(name, query_type, lookup_options.clone());
             if let Some(rrset) = &answer {
@@ -651,11 +638,7 @@ where
         use LookupControlFlow::*;
         let result = match result {
             Continue(Err(LookupError::ResponseCode(ResponseCode::NXDomain))) => {
-                if self
-                    .0
-                    .keys()
-                    .any(|key| (key.name() as &Name) == name || name.zone_of(key.name()))
-                {
+                if self.name_exists(name) || self.wildcard_for(name).is_some() {
                     tracing::trace!("Other types exist at the same name: NameExists");
                     return Continue(Err(LookupError::NameExists));
                 } else {
@@ -683,47 +666,144 @@ where
         })
     }
 
-    /// Perform an AXFR or ANY record lookup, returning all available records for this zone.
-    async fn lookup_any(
-        &self,
-        name: &Name,
-        query_type: RecordType,
-        lookup_options: LookupOptions,
-    ) -> LookupChain<LookupRecords> {
-        debug_assert!(matches!(query_type, RecordType::AXFR | RecordType::ANY));
+    /// Perform an AXFR, returning every record in the zone, bracketed by the SOA.
+    async fn lookup_axfr(&self, lookup_options: LookupOptions) -> LookupChain<LookupRecords> {
+        use LookupControlFlow::Continue;
 
         let records: Vec<Arc<RecordSet>> = self
             .0
             .records()
             .map(|rset| Arc::new(rset.clone()))
             .collect();
-        tracing::trace!("Lookup AXFR|ANY {} records", records.len());
+        tracing::trace!("Lookup AXFR {} records", records.len());
 
-        let cf = match query_type {
-            RecordType::AXFR => {
-                let soa = if let LookupControlFlow::Continue(Ok(res)) =
-                    Lookup::soa_secure(self.0, lookup_options.clone()).await
-                {
-                    res.unwrap_record()
-                } else {
-                    None
-                };
-                //TODO: Proper error handling for missing SOA records
+        let soa = match Lookup::soa_secure(self.0, lookup_options.clone()).await {
+            Continue(Ok(res)) => res.unwrap_record(),
+            _ => None,
+        };
 
-                LookupControlFlow::Continue(Ok(LookupRecords::axfr(
-                    soa.expect("SOA Record available in zone"),
-                    records,
-                    lookup_options,
-                )))
+        let Some(soa) = soa else {
+            tracing::error!(origin=%ZoneInfo::origin(self.0), "zone has no SOA, cannot transfer");
+            return (
+                Continue(Err(LookupError::from(ResponseCode::ServFail))),
+                None,
+            );
+        };
+
+        (
+            Continue(Ok(LookupRecords::axfr(soa, records, lookup_options))),
+            None,
+        )
+    }
+
+    /// Perform an ANY lookup for the RRsets at `name`, subject to the ANY policy in
+    /// the lookup options.
+    ///
+    /// If nothing is found at the name, this returns `NXDomain`, and the caller
+    /// distinguishes between a name that doesn't exist and an empty non-terminal.
+    fn lookup_any(&self, name: &Name, lookup_options: LookupOptions) -> LookupChain<LookupRecords> {
+        use LookupControlFlow::Continue;
+
+        let policy = lookup_options.any_policy();
+        if policy == AnyPolicy::NotImp {
+            return (Continue(Err(LookupError::from(ResponseCode::NotImp))), None);
+        }
+
+        let mut rrsets = self.rrsets_at(name);
+        if rrsets.is_empty()
+            && let Some(wildcard) = self.wildcard_for(name)
+        {
+            rrsets = self
+                .rrsets_at(&wildcard)
+                .into_iter()
+                .map(|rrset| rrset.with_name(name.clone()))
+                .collect();
+        }
+
+        if rrsets.is_empty() {
+            return (
+                Continue(Err(LookupError::from(ResponseCode::NXDomain))),
+                None,
+            );
+        }
+
+        match policy {
+            AnyPolicy::Full | AnyPolicy::NotImp => {}
+            AnyPolicy::Minimal => rrsets.truncate(1),
+            AnyPolicy::Hinfo => {
+                let mut hinfo = RecordSet::new(name.clone(), RecordType::HINFO);
+                hinfo.set_dns_class(ZoneInfo::dns_class(self.0));
+                hinfo.set_ttl(TimeToLive::from(3600));
+                // RFC 8482 section 4.2: CPU is "RFC8482", OS is empty.
+                let _ = hinfo.push(RData::HINFO(HINFO::new("RFC8482".into(), String::new())));
+                rrsets = vec![hinfo];
             }
-            RecordType::ANY => LookupControlFlow::Continue(Ok(LookupRecords::any(
-                records,
+        }
+        tracing::trace!("Lookup ANY {} rrsets ({policy})", rrsets.len());
+
+        (
+            Continue(Ok(LookupRecords::any(
+                rrsets.into_iter().map(Arc::new).collect(),
                 name.clone(),
                 lookup_options,
             ))),
-            _ => panic!("Lookup {query_type} on lookup_any arm"),
-        };
-        (cf, None)
+            None,
+        )
+    }
+
+    /// All of the RRsets at exactly this name.
+    fn rrsets_at(&self, name: &Name) -> Vec<RecordSet> {
+        let start = RrKey::new(name.clone(), RecordType::Unknown(u16::MIN));
+        let end = RrKey::new(name.clone(), RecordType::Unknown(u16::MAX));
+        self.0
+            .range(&start..=&end)
+            .filter(|(_, rrset)| !rrset.is_empty())
+            .map(|(_, rrset)| rrset.clone())
+            .collect()
+    }
+
+    /// Whether this name exists in the zone: it has records itself, or is an
+    /// empty non-terminal with records below it.
+    ///
+    /// RRsets which have had all of their records removed (by an update) are
+    /// still stored, but do not make a name exist.
+    fn name_exists(&self, name: &Name) -> bool {
+        self.0
+            .records()
+            .any(|rrset| !rrset.is_empty() && (rrset.name() == name || name.zone_of(rrset.name())))
+    }
+
+    /// The wildcard name which synthesizes answers for `name`, if there is one.
+    ///
+    /// Per [RFC 4592](https://datatracker.ietf.org/doc/html/rfc4592#section-3.3.1),
+    /// a wildcard applies only if the name does not exist at all, and only the wildcard
+    /// directly below the *closest encloser* (the nearest existing ancestor) counts.
+    fn wildcard_for(&self, name: &Name) -> Option<Name> {
+        // if this is a wildcard or a root, both should break continued lookups
+        if name.is_wildcard() || name.is_root() || self.name_exists(name) {
+            return None;
+        }
+
+        let origin = ZoneInfo::origin(self.0);
+        if !origin.zone_of(name) {
+            return None;
+        }
+
+        let mut encloser = name.base_name();
+        while !self.name_exists(&encloser) {
+            if encloser.is_root() || !origin.zone_of(&encloser) {
+                return None;
+            }
+            encloser = encloser.base_name();
+        }
+        if !origin.zone_of(&encloser) {
+            return None;
+        }
+
+        // The wildcard is `*` prepended to the closest encloser. (`Name::into_wildcard`
+        // would instead replace the encloser's first label.)
+        let wildcard = encloser.prepend_label("*").ok()?;
+        (!self.rrsets_at(&wildcard).is_empty()).then_some(wildcard)
     }
 
     /// Perform a direct lookup for a set of records matching the query type
@@ -760,7 +840,8 @@ where
 
         {
             self.0
-            .range(&start_range_key..&end_range_key)
+            .range(&start_range_key..=&end_range_key)
+            .filter(|(_, rr_set)| !rr_set.is_empty())
             // remember CNAME can be the only record at a particular label
             .find(|(key, _)| {
                 key.record_type == query_type
@@ -781,35 +862,18 @@ where
         query_type: RecordType,
         lookup_options: LookupOptions,
     ) -> Option<RecordSet> {
-        // if this is a wildcard or a root, both should break continued lookups
-        if name.is_wildcard() || name.is_root() {
-            tracing::trace!("Not recursing in root or wildcard name");
-            return None;
-        }
-        tracing::debug!("Wildcard lookup for {}", name);
-        let mut wildcard = name.clone().into_wildcard();
+        let wildcard = self.wildcard_for(name)?;
+        tracing::debug!("Wildcard lookup for {name} via {wildcard}");
 
-        loop {
-            let Some(rrset) = self.lookup_record(&wildcard, query_type, lookup_options.clone())
-            else {
-                let parent = wildcard.base_name();
-                if parent.is_root() {
-                    tracing::trace!("No wildcard records found");
-                    return None;
-                }
+        let rrset = self.lookup_record(&wildcard, query_type, lookup_options)?;
 
-                wildcard = parent.into_wildcard();
-                continue;
-            };
+        // we need to change the name to the query name in the result set since this was a wildcard
+        let new_answer = rrset.with_name(name.clone());
 
-            // we need to change the name to the query name in the result set since this was a wildcard
-            let new_answer = rrset.with_name(name.clone());
+        //TODO This needs to be signed.
+        tracing::warn!("New answer created, need to re-sign it if DNSSEC is enabled");
 
-            //TODO This needs to be signed.
-            tracing::warn!("New answer created, need to re-sign it if DNSSEC is enabled");
-
-            return Some(new_answer);
-        }
+        Some(new_answer)
     }
 
     #[tracing::instrument("additional_search", skip_all, fields(name=%original_name, query=%original_query_type), level = "trace")]

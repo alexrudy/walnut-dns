@@ -18,7 +18,7 @@ use walnut_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use walnut_proto::rr::{RecordType, ZoneID};
 
 use crate::authority::edns::lookup_options_for_edns;
-use crate::authority::lookup::{LookupControlFlow, LookupOptions, LookupRecords};
+use crate::authority::lookup::{AnyPolicy, LookupControlFlow, LookupOptions, LookupRecords};
 use crate::authority::{LookupError, Search, Update};
 use crate::error::HickoryError;
 use crate::lookup::QueryLookup;
@@ -166,6 +166,7 @@ pub trait CatalogManager<A> {
 /// - Multiple zone authorities per name
 pub struct Catalog<A> {
     zones: Arc<dyn CatalogStore<A> + Send + Sync + 'static>,
+    any_policy: AnyPolicy,
 }
 
 impl<A> fmt::Debug for Catalog<A> {
@@ -178,6 +179,7 @@ impl<A> Clone for Catalog<A> {
     fn clone(&self) -> Self {
         Self {
             zones: self.zones.clone(),
+            any_policy: self.any_policy,
         }
     }
 }
@@ -205,9 +207,11 @@ async fn lookup_response(
             }
             // This request was refused
             // TODO: there are probably other error cases that should just drop through (FormErr, ServFail)
-            Err(LookupError::ResponseCode(ResponseCode::Refused)) => {
-                tracing::trace!("authority refused lookup");
-                lookup.set_response_code(ResponseCode::Refused);
+            Err(LookupError::ResponseCode(
+                code @ (ResponseCode::Refused | ResponseCode::NotImp | ResponseCode::NotAuth),
+            )) => {
+                tracing::trace!("authority declined lookup: {code}");
+                lookup.set_response_code(code);
                 return lookup;
             }
             Err(e) => {
@@ -402,8 +406,9 @@ async fn lookup_response(
 async fn lookup(
     authorities: &[&(dyn Search + 'static)],
     query: DnsQuery,
+    any_policy: AnyPolicy,
 ) -> Result<QueryLookup, LookupError> {
-    let lookup_options = lookup_options_for_edns(query.extensions());
+    let lookup_options = lookup_options_for_edns(query.extensions()).with_any_policy(any_policy);
 
     for authority in authorities.iter() {
         tracing::debug!(
@@ -465,7 +470,16 @@ impl<A> Catalog<A> {
     {
         Self {
             zones: Arc::new(zones),
+            any_policy: AnyPolicy::default(),
         }
+    }
+
+    /// Set how this catalog answers queries of type `ANY`.
+    ///
+    /// The default is [`AnyPolicy::Full`], which returns every RRset at the name.
+    pub fn with_any_policy(mut self, any_policy: AnyPolicy) -> Self {
+        self.any_policy = any_policy;
+        self
     }
 
     /// Insert or update zones for a given name
@@ -601,7 +615,7 @@ where
             .map(|za| za as _)
             .collect::<Vec<&(dyn Search + 'static)>>();
 
-        lookup(&refs, query).await
+        lookup(&refs, query, self.any_policy).await
     }
 }
 

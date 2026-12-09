@@ -5,6 +5,7 @@ use clap::arg;
 use tracing_subscriber::EnvFilter;
 use walnut_dns::{
     Catalog, SqliteStore,
+    authority::AnyPolicy,
     messages::server::Decoded,
     server::{
         CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
@@ -36,6 +37,11 @@ async fn main() -> Result<(), ()> {
             arg!(--address <ADDRESS> "Address to listen on")
                 .value_parser(clap::value_parser!(IpAddr))
                 .default_value("127.0.0.1"),
+        )
+        .arg(
+            arg!(--"any-policy" <POLICY> "How to answer queries of type ANY (RFC 8482)")
+                .value_parser(clap::builder::PossibleValuesParser::new(AnyPolicy::NAMES))
+                .default_value("full"),
         );
 
     let args = cmd.get_matches();
@@ -45,7 +51,13 @@ async fn main() -> Result<(), ()> {
         .expect("address is required");
     let port = args.get_one::<u16>("port").expect("port is required");
 
-    if let Err(error) = server(*address, *port, db).await {
+    let any_policy: AnyPolicy = args
+        .get_one::<String>("any-policy")
+        .expect("any-policy has a default")
+        .parse()
+        .expect("any-policy was validated by clap");
+
+    if let Err(error) = server(*address, *port, db, any_policy).await {
         eprintln!("{error}");
         Err(())
     } else {
@@ -57,10 +69,11 @@ async fn server(
     address: IpAddr,
     port: u16,
     db: &PathBuf,
+    any_policy: AnyPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let connection = rusqlite::Connection::open(db)?;
     let store = SqliteStore::new(connection.into()).await?;
-    let catalog = Catalog::new(store);
+    let catalog = Catalog::new(store).with_any_policy(any_policy);
 
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
