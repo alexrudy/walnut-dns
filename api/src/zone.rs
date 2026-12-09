@@ -29,7 +29,7 @@ where
 
     let span = tracing::Span::current();
 
-    let result = spawn_blocking(move || span.in_scope(|| callback(&mut conn)))
+    spawn_blocking(move || span.in_scope(|| callback(&mut conn)))
         .await
         .map_err(|error| {
             tracing::error!("database panic: {:?}", error);
@@ -42,9 +42,7 @@ where
                 tracing::error!("database error: {:?}", error);
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
-        });
-
-    result
+        })
 }
 
 /// Get a single zone by ID
@@ -52,7 +50,7 @@ async fn get_zone(
     State(manager): State<ConnectionManager>,
     Path(id): Path<ZoneID>,
 ) -> Result<impl IntoResponse, Response<Body>> {
-    let zone = connected(manager, move |conn| ZonePersistence::new(&conn).get(id)).await?;
+    let zone = connected(manager, move |conn| ZonePersistence::new(conn).get(id)).await?;
 
     Ok(Json(zone))
 }
@@ -141,7 +139,7 @@ async fn get_rrset(
 ) -> Result<impl IntoResponse, Response<Body>> {
     let rrkey = RrKey::new(name, rrtype);
     connected(manager, move |conn| {
-        let zx = ZonePersistence::new(&conn);
+        let zx = ZonePersistence::new(conn);
         let zone = zx.get(id)?;
         Ok(zone.records.get(&rrkey).cloned())
     })
@@ -262,7 +260,7 @@ async fn delete_rrset(
 async fn list_all_zones(
     State(manager): State<ConnectionManager>,
 ) -> Result<impl IntoResponse, Response<Body>> {
-    connected(manager, move |conn| ZonePersistence::new(&conn).summaries())
+    connected(manager, move |conn| ZonePersistence::new(conn).summaries())
         .await
         .map(Json)
 }
@@ -272,7 +270,7 @@ async fn list_zones(
     Path(name): Path<Name>,
 ) -> Result<impl IntoResponse, Response<Body>> {
     connected(manager, move |conn| {
-        let zx = ZonePersistence::new(&conn);
+        let zx = ZonePersistence::new(conn);
         let zones = zx.list(&name)?;
         Ok(zones)
     })
@@ -287,7 +285,7 @@ async fn find_zone(
     connected(
         manager,
         move |conn| -> Result<Option<Vec<Zone>>, rusqlite::Error> {
-            let zx = ZonePersistence::new(&conn);
+            let zx = ZonePersistence::new(conn);
             let zone = zx.find(&name)?;
             Ok(zone)
         },
