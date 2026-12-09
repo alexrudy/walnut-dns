@@ -7,7 +7,7 @@ use walnut_dns::authority::{AnyPolicy, Records as _};
 use walnut_dns::server::{CatalogService, MessageMetadataLayer, ValidateLookupLayer};
 use walnut_dns::{Catalog, SqliteStore};
 use walnut_proto::op::{Message, Query, ResponseCode};
-use walnut_proto::rr::rdata::{A, NS, SOA, TXT};
+use walnut_proto::rr::rdata::{A, AAAA, NS, SOA, TXT};
 use walnut_proto::rr::{Name, RData, Record, RecordType, RrKey, SerialNumber, Zone, ZoneType};
 
 mod support;
@@ -62,6 +62,33 @@ fn zone() -> Zone {
         &mut zone,
         "leaf.mid.example.com.",
         RData::A(A::new(192, 0, 2, 7)),
+    );
+
+    // A delegation: one in-bailiwick nameserver (needs glue), one out-of-bailiwick.
+    let sub = "sub.example.com.";
+    add(&mut zone, sub, RData::NS(NS(name("ns1.sub.example.com."))));
+    add(&mut zone, sub, RData::NS(NS(name("ns.elsewhere.net."))));
+    add(
+        &mut zone,
+        "ns1.sub.example.com.",
+        RData::A(A::new(192, 0, 2, 53)),
+    );
+    add(
+        &mut zone,
+        "ns1.sub.example.com.",
+        RData::AAAA(AAAA::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 53)),
+    );
+    // Data below the cut which the parent holds, but must not answer from.
+    add(
+        &mut zone,
+        "occluded.sub.example.com.",
+        RData::A(A::new(192, 0, 2, 66)),
+    );
+    // A nested cut below the first one: the outer cut still wins.
+    add(
+        &mut zone,
+        "deep.sub.example.com.",
+        RData::NS(NS(name("ns.deep.example.org."))),
     );
     zone
 }
@@ -255,4 +282,161 @@ async fn axfr_at_apex_returns_zone_bracketed_by_soa() {
     let last = response.answers.last().unwrap();
     assert_eq!(first.record_type(), RecordType::SOA);
     assert_eq!(last.record_type(), RecordType::SOA);
+}
+
+// --- Delegation (finding 2) ---
+
+fn authority_ns_targets(message: &Message) -> Vec<Name> {
+    let mut targets: Vec<Name> = message
+        .authorities
+        .iter()
+        .filter_map(|r| r.data().as_ns().map(|ns| ns.0.clone()))
+        .collect();
+    targets.sort();
+    targets
+}
+
+/// Assert a response is a well-formed referral to `sub.example.com.`
+fn assert_referral_to_sub(response: &Message) {
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        !response.metadata.authoritative,
+        "referrals are not authoritative"
+    );
+    assert!(response.answers.is_empty(), "{:?}", response.answers);
+    let mut expected = vec![name("ns.elsewhere.net."), name("ns1.sub.example.com.")];
+    expected.sort();
+    assert_eq!(authority_ns_targets(response), expected);
+    assert!(
+        response
+            .authorities
+            .iter()
+            .all(|r| r.name() == &name("sub.example.com.")),
+        "NS must be owned by the cut"
+    );
+    assert!(
+        response
+            .authorities
+            .iter()
+            .all(|r| r.record_type() != RecordType::SOA),
+        "a referral carries no SOA"
+    );
+}
+
+#[tokio::test]
+async fn referral_for_name_below_cut() {
+    let response = query("www.sub.example.com.", RecordType::A).await;
+    assert_referral_to_sub(&response);
+}
+
+#[tokio::test]
+async fn referral_includes_glue_only_for_in_bailiwick_servers() {
+    let response = query("www.sub.example.com.", RecordType::A).await;
+
+    let mut glue_types: Vec<_> = response
+        .additionals
+        .iter()
+        .map(Record::record_type)
+        .collect();
+    glue_types.sort();
+    assert_eq!(glue_types, vec![RecordType::A, RecordType::AAAA]);
+    assert!(
+        response
+            .additionals
+            .iter()
+            .all(|r| r.name() == &name("ns1.sub.example.com.")),
+        "no glue for ns.elsewhere.net: {:?}",
+        response.additionals
+    );
+}
+
+#[tokio::test]
+async fn referral_at_the_cut_itself() {
+    for ty in [
+        RecordType::A,
+        RecordType::NS,
+        RecordType::TXT,
+        RecordType::ANY,
+    ] {
+        let response = query("sub.example.com.", ty).await;
+        assert_referral_to_sub(&response);
+    }
+}
+
+#[tokio::test]
+async fn referral_takes_precedence_over_occluded_data() {
+    // The parent holds an A record below the cut, but must not answer from it.
+    let response = query("occluded.sub.example.com.", RecordType::A).await;
+    assert_referral_to_sub(&response);
+}
+
+#[tokio::test]
+async fn referral_takes_precedence_over_wildcards() {
+    // `*.example.com` would match, but the name is below a delegation.
+    let response = query("anything.sub.example.com.", RecordType::A).await;
+    assert_referral_to_sub(&response);
+}
+
+#[tokio::test]
+async fn nested_cut_refers_to_outermost_delegation() {
+    let response = query("host.deep.sub.example.com.", RecordType::A).await;
+    assert_referral_to_sub(&response);
+}
+
+#[tokio::test]
+async fn ds_at_cut_is_answered_by_parent() {
+    // DS lives in the parent: this is an authoritative NODATA, not a referral.
+    let response = query("sub.example.com.", RecordType::DS).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authoritative);
+    assert!(response.answers.is_empty());
+    assert!(
+        response
+            .authorities
+            .iter()
+            .any(|r| r.record_type() == RecordType::SOA),
+        "NODATA carries the SOA"
+    );
+}
+
+#[tokio::test]
+async fn ds_below_cut_is_still_a_referral() {
+    let response = query("www.sub.example.com.", RecordType::DS).await;
+    assert_referral_to_sub(&response);
+}
+
+#[tokio::test]
+async fn apex_ns_is_not_a_delegation() {
+    let response = query("example.com.", RecordType::NS).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authoritative);
+    assert_eq!(answer_types(&response), vec![RecordType::NS]);
+}
+
+#[tokio::test]
+async fn names_outside_the_cut_are_unaffected() {
+    // Siblings of the cut, including one sharing a label prefix.
+    let response = query("host.example.com.", RecordType::TXT).await;
+    assert!(response.metadata.authoritative);
+    assert_eq!(answer_types(&response), vec![RecordType::TXT]);
+
+    let response = query("notsub.example.com.", RecordType::A).await;
+    assert!(
+        response.metadata.authoritative,
+        "wildcard answer is authoritative"
+    );
+    assert_eq!(answer_types(&response), vec![RecordType::A]);
+}
+
+#[tokio::test]
+async fn axfr_includes_delegation_records() {
+    let response = query("example.com.", RecordType::AXFR).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authoritative);
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|r| r.name() == &name("sub.example.com.") && r.record_type() == RecordType::NS)
+    );
 }

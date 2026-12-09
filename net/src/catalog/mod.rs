@@ -199,6 +199,24 @@ async fn lookup_response(
 
     if authority.zone_type().is_authoritative() {
         let answers = match result {
+            // The name is delegated to a child zone. We are not authoritative for it, so
+            // the response has no answers (and no AA flag), only the NS set and glue.
+            Ok(records) if records.is_referral() => {
+                tracing::trace!("referral to delegated zone");
+                lookup.set_response_code(ResponseCode::NoError);
+                lookup.set_authoritative(false);
+
+                if let Some((ns, glue)) = records.into_referral() {
+                    let sections = lookup.records_mut();
+                    sections.authorities =
+                        ns.records(lookup_options.dnssec_ok()).cloned().collect();
+                    sections.additionals = glue
+                        .iter()
+                        .flat_map(|rrset| rrset.records(false).cloned())
+                        .collect();
+                }
+                return lookup;
+            }
             Ok(records) => {
                 tracing::trace!("authoritative lookup successful");
                 lookup.set_response_code(ResponseCode::NoError);
