@@ -30,6 +30,7 @@ pub use self::udp::{
 };
 use self::validate::ResponseValidation;
 
+pub mod bailiwick;
 pub mod case;
 pub mod channel;
 pub mod edns;
