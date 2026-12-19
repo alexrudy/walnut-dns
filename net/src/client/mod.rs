@@ -28,6 +28,7 @@ use self::retry::{Retry, RetryConfig};
 pub use self::udp::{
     DnsUdpConnection, DnsUdpConnectionConfiguration, DnsUdpProtocol, DnsUdpTransport,
 };
+use self::validate::ResponseValidation;
 
 pub mod case;
 pub mod channel;
@@ -41,6 +42,7 @@ mod messages;
 pub mod nameserver;
 pub mod retry;
 mod udp;
+pub mod validate;
 
 pub(crate) type DnsService =
     chateau::services::SharedService<DnsRequest, DnsResponse, DnsClientError>;
@@ -136,14 +138,14 @@ impl Client {
             registry.insert(Nameserver::new(ns, &channels)?);
             addresses.push(ns.address);
         }
-        // DnsRequest ─ FixedServers ─▶ ExchangeRequest ─ Retry ─ Case ─ Edns ─ Exchange ─▶ Dispatcher
+        // DnsRequest ─ FixedServers ─▶ ExchangeRequest ─ Retry ─ Case ─ Validate ─ Edns ─ Exchange ─▶ Dispatcher
         let svc = FixedServers::new(
             Retry::new(
                 CaseRandomization::new(
-                    EdnsRequest::new(
+                    ResponseValidation::new(EdnsRequest::new(
                         Exchange::new(Dispatcher::new(registry, configuration.dispatch)),
                         configuration.max_payload_len,
-                    ),
+                    )),
                     configuration.case,
                 ),
                 configuration.retry,

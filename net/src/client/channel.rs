@@ -481,3 +481,44 @@ mod tests {
         assert_eq!(channel.protocol(), Protocol::Tls);
     }
 }
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use tokio::net::UdpSocket;
+    use walnut_proto::op::MessageType;
+
+    /// A response from some other address than the one we asked is refused,
+    /// even if it carries the right ID.
+    #[tokio::test]
+    async fn udp_response_from_another_address_is_refused() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let impostor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let mut message = Message::from_vec(&buf[..n]).unwrap();
+            message.metadata.message_type = MessageType::Response;
+            impostor
+                .send_to(&message.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+
+        let mut channel = ChannelManager::default()
+            .connect(&Endpoint::udp(addr))
+            .unwrap();
+        let mut request = Message::query();
+        request.metadata.id = 5;
+        let error = tokio::time::timeout(Duration::from_secs(2), channel.call(request))
+            .await
+            .expect("an answer arrived")
+            .unwrap_err();
+        assert!(
+            matches!(error, DnsClientError::InvalidResponse(_)),
+            "{error:?}"
+        );
+    }
+}

@@ -33,6 +33,9 @@ pub enum DnsClientError {
     #[error("Request timed out")]
     Timeout,
 
+    #[error("Invalid response: {0}")]
+    InvalidResponse(String),
+
     #[error(
         "Response did not preserve the case of the query name: sent {sent}, received {received}"
     )]
@@ -61,6 +64,7 @@ impl DnsClientError {
                 | DnsClientError::Service(_)
                 | DnsClientError::Closed
                 | DnsClientError::Timeout
+                | DnsClientError::InvalidResponse(_)
                 | DnsClientError::Unavailable(_)
         )
     }
@@ -90,7 +94,15 @@ where
         match error {
             ConnectionError::Connecting(error) => DnsClientError::Transport(error.into()),
             ConnectionError::Handshaking(error) => DnsClientError::Protocol(error.into()),
-            ConnectionError::Service(error) => DnsClientError::Service(error.into()),
+            // The connection's own errors are already `DnsClientError`s, which
+            // the connection manager boxes. Unbox them rather than nesting.
+            ConnectionError::Service(error) => {
+                let error: BoxError = error.into();
+                match error.downcast::<DnsClientError>() {
+                    Ok(error) => *error,
+                    Err(error) => DnsClientError::Service(error),
+                }
+            }
             ConnectionError::Unavailable => {
                 DnsClientError::Unavailable("UDP Connection not possible".into())
             }

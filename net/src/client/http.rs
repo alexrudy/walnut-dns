@@ -92,8 +92,10 @@ where
         DnsOverHttpsFuture(Box::pin(async move {
             let mut buf = BytesMut::with_capacity(512);
 
+            // RFC 8484 asks for an ID of zero on the wire, which lets HTTP
+            // caches share answers. The caller's ID is put back on the response.
             let mut msg: Message = req;
-            msg.metadata.id = 0;
+            let id = std::mem::replace(&mut msg.metadata.id, 0);
 
             codec.encode(msg, &mut buf)?;
 
@@ -140,9 +142,10 @@ where
                 .map_err(|error| DnsClientError::Service(error.into()))?;
 
             let mut body = BytesMut::from(res.into_body().collect().await?.to_bytes());
-            let msg = codec
-                .decode(&mut body)?
-                .expect("Entire frame is availalbe to codec");
+            let mut msg = codec.decode(&mut body)?.ok_or_else(|| {
+                DnsClientError::Protocol("incomplete DNS message in HTTP response body".into())
+            })?;
+            msg.metadata.id = id;
             Ok(msg)
         }))
     }
