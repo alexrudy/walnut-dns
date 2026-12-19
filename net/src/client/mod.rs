@@ -13,6 +13,7 @@ use crate::cache::{DnsCache, DnsCacheService};
 use crate::messages::{DnsRequest, DnsRequestOptions, DnsResponse};
 use walnut_proto::rr::RecordSet;
 
+use self::case::{CaseConfig, CaseRandomization};
 use self::channel::{BindSettings, ChannelManager, ChannelSettings};
 use self::edns::{DEFAULT_MAX_PAYLOAD, EdnsRequest};
 pub use self::error::DnsClientError;
@@ -23,10 +24,12 @@ pub use self::messages::{DnsRequestLayer, DnsRequestMiddleware, ResponseAdapter}
 use self::nameserver::{
     DispatchConfig, Dispatcher, Nameserver, NameserverConfig, NameserverRegistry,
 };
+use self::retry::{Retry, RetryConfig};
 pub use self::udp::{
     DnsUdpConnection, DnsUdpConnectionConfiguration, DnsUdpProtocol, DnsUdpTransport,
 };
 
+pub mod case;
 pub mod channel;
 pub mod edns;
 pub mod endpoint;
@@ -36,6 +39,7 @@ pub mod exchange;
 mod http;
 mod messages;
 pub mod nameserver;
+pub mod retry;
 mod udp;
 
 pub(crate) type DnsService =
@@ -49,6 +53,12 @@ pub struct ClientConfiguration {
     nameserver: Vec<NameserverConfig>,
     #[serde(default, alias = "pool")]
     dispatch: DispatchConfig,
+    /// Attempts and deadline for each request.
+    #[serde(default)]
+    retry: RetryConfig,
+    /// What to do when a response doesn't preserve a randomized query name.
+    #[serde(default)]
+    case: CaseConfig,
     #[serde(default)]
     bind: BindSettings,
 }
@@ -72,6 +82,8 @@ impl Default for ClientConfiguration {
             max_payload_len: DEFAULT_MAX_PAYLOAD,
             nameserver: Vec::new(),
             dispatch: DispatchConfig::default(),
+            retry: RetryConfig::default(),
+            case: CaseConfig::default(),
             bind: BindSettings::default(),
         }
     }
@@ -124,11 +136,17 @@ impl Client {
             registry.insert(Nameserver::new(ns, &channels)?);
             addresses.push(ns.address);
         }
-        // DnsRequest ─ FixedServers ─▶ ExchangeRequest ─ Edns ─ Exchange ─▶ Dispatcher
+        // DnsRequest ─ FixedServers ─▶ ExchangeRequest ─ Retry ─ Case ─ Edns ─ Exchange ─▶ Dispatcher
         let svc = FixedServers::new(
-            EdnsRequest::new(
-                Exchange::new(Dispatcher::new(registry, configuration.dispatch)),
-                configuration.max_payload_len,
+            Retry::new(
+                CaseRandomization::new(
+                    EdnsRequest::new(
+                        Exchange::new(Dispatcher::new(registry, configuration.dispatch)),
+                        configuration.max_payload_len,
+                    ),
+                    configuration.case,
+                ),
+                configuration.retry,
             ),
             addresses,
         );
@@ -163,7 +181,7 @@ impl Client {
     }
 
     #[tracing::instrument(skip_all, fields(dns.label=%query.name, dns.type=%query.query_type, dns.id=tracing::field::Empty))]
-    pub fn lookup(&self, mut query: Query, options: DnsRequestOptions) -> ClientResponseFuture {
+    pub fn lookup(&self, query: Query, options: DnsRequestOptions) -> ClientResponseFuture {
         use rand::prelude::*;
 
         let mut rng = rand::rng();
@@ -171,18 +189,10 @@ impl Client {
         message.metadata.id = rng.random();
         tracing::Span::current().record("dns.id", tracing::field::display(message.metadata.id));
 
-        let mut original_query = None;
-
-        if options.case_randomization {
-            tracing::trace!("randomizing label case");
-            original_query = Some(query.clone());
-            query.name.randomize_label_case();
-        }
-
         message.add_query(query);
         message.metadata.recursion_desired = options.recursion_desired;
 
-        let request = DnsRequest::new(message, options).with_original_query(original_query);
+        let request = DnsRequest::new(message, options);
         ClientResponseFuture(self.inner.clone().oneshot(request))
     }
 

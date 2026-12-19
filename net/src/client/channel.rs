@@ -91,7 +91,7 @@ impl Default for ChannelSettings {
                     })
                     .with_no_client_auth(),
             ),
-            connect_timeout: Some(Duration::from_secs(5)),
+            connect_timeout: Some(Duration::from_secs(2)),
             idle_timeout: Some(Duration::from_secs(60)),
         }
     }

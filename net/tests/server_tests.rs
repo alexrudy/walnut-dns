@@ -447,7 +447,7 @@ async fn lazy_tls_client(
     let mut ns = Nameserver::empty(ipaddr.ip());
     ns.push_channel(conn);
 
-    let svc = SharedService::new(DnsRequestMiddleware::new(ns));
+    let svc = SharedService::new(DnsRequestMiddleware::<_, Message>::new(ns));
 
     Client::from_service(svc)
 }
@@ -480,7 +480,7 @@ async fn lazy_https_client(
     let mut ns = Nameserver::empty(ipaddr.ip());
     ns.push_channel(conn);
 
-    let svc = SharedService::new(DnsRequestMiddleware::new(ns));
+    let svc = SharedService::new(DnsRequestMiddleware::<_, Message>::new(ns));
 
     Client::from_service(svc)
 }
