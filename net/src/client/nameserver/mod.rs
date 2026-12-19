@@ -23,9 +23,7 @@ use tracing::Instrument as _;
 use walnut_proto::op::Message;
 
 pub use self::config::{HealthConfig, NameserverConfig, TransportConfig, TransportPolicy};
-pub use self::dispatch::{
-    DispatchConfig, DispatchStrategy, Dispatcher, FixedServers, ServerRequest,
-};
+pub use self::dispatch::{DispatchConfig, DispatchStrategy, Dispatcher, ServerRequest};
 use self::monitor::MonitoredConnection;
 pub use self::monitor::{PriorityTier, StatsSnapshot};
 pub use self::registry::{NameserverProfile, NameserverRegistry};

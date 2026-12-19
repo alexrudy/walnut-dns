@@ -449,7 +449,7 @@ async fn lazy_tls_client(
 
     let svc = SharedService::new(DnsRequestMiddleware::new(ns));
 
-    Client::from_service(svc, 2048)
+    Client::from_service(svc)
 }
 
 #[cfg(all(feature = "h2", feature = "tls"))]
@@ -482,7 +482,7 @@ async fn lazy_https_client(
 
     let svc = SharedService::new(DnsRequestMiddleware::new(ns));
 
-    Client::from_service(svc, 2048)
+    Client::from_service(svc)
 }
 
 async fn client_thread_www(future: impl Future<Output = Client>) {

@@ -1,13 +1,12 @@
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use chateau::services::SharedService;
 use pin_project::pin_project;
 use serde::Deserialize;
 use tower::ServiceExt;
-use walnut_proto::op::{Edns, Message, OpCode, Query};
+use walnut_proto::op::{Message, OpCode, Query};
 use walnut_proto::rr::{DNSClass, Name, RecordType};
 
 use crate::cache::{DnsCache, DnsCacheService};
@@ -15,20 +14,24 @@ use crate::messages::{DnsRequest, DnsRequestOptions, DnsResponse};
 use walnut_proto::rr::RecordSet;
 
 use self::channel::{BindSettings, ChannelManager, ChannelSettings};
+use self::edns::{DEFAULT_MAX_PAYLOAD, EdnsRequest};
 pub use self::error::DnsClientError;
+use self::exchange::{Exchange, FixedServers};
 #[cfg(feature = "h2")]
 pub use self::http::{DnsOverHttp, DnsOverHttpLayer, DnsOverHttpsFuture};
 pub use self::messages::{DnsRequestLayer, DnsRequestMiddleware, ResponseAdapter};
 use self::nameserver::{
-    DispatchConfig, Dispatcher, FixedServers, Nameserver, NameserverConfig, NameserverRegistry,
+    DispatchConfig, Dispatcher, Nameserver, NameserverConfig, NameserverRegistry,
 };
 pub use self::udp::{
     DnsUdpConnection, DnsUdpConnectionConfiguration, DnsUdpProtocol, DnsUdpTransport,
 };
 
 pub mod channel;
+pub mod edns;
 pub mod endpoint;
 mod error;
+pub mod exchange;
 #[cfg(any(feature = "h2-ring", feature = "h2-aws-lc"))]
 mod http;
 mod messages;
@@ -40,13 +43,18 @@ pub(crate) type DnsService =
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClientConfiguration {
-    #[serde(default)]
+    /// UDP payload size to advertise with EDNS.
+    #[serde(default = "default_max_payload_len")]
     max_payload_len: u16,
     nameserver: Vec<NameserverConfig>,
     #[serde(default, alias = "pool")]
     dispatch: DispatchConfig,
     #[serde(default)]
     bind: BindSettings,
+}
+
+fn default_max_payload_len() -> u16 {
+    DEFAULT_MAX_PAYLOAD
 }
 
 impl From<NameserverConfig> for ClientConfiguration {
@@ -61,23 +69,10 @@ impl From<NameserverConfig> for ClientConfiguration {
 impl Default for ClientConfiguration {
     fn default() -> Self {
         ClientConfiguration {
-            max_payload_len: 2048,
+            max_payload_len: DEFAULT_MAX_PAYLOAD,
             nameserver: Vec::new(),
             dispatch: DispatchConfig::default(),
             bind: BindSettings::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ClientSettings {
-    max_payload_len: u16,
-}
-
-impl From<ClientConfiguration> for ClientSettings {
-    fn from(value: ClientConfiguration) -> Self {
-        ClientSettings {
-            max_payload_len: value.max_payload_len,
         }
     }
 }
@@ -86,7 +81,6 @@ impl From<ClientConfiguration> for ClientSettings {
 #[derive(Debug, Clone)]
 pub struct Client {
     inner: DnsService,
-    config: Arc<ClientSettings>,
 }
 
 impl Client {
@@ -113,9 +107,6 @@ impl Client {
         configuration: ClientConfiguration,
         channels: ChannelManager,
     ) -> Result<Client, DnsClientError> {
-        let config = Arc::new(ClientSettings {
-            max_payload_len: configuration.max_payload_len,
-        });
         let channels = if configuration.bind.is_empty() {
             channels
         } else {
@@ -133,10 +124,16 @@ impl Client {
             registry.insert(Nameserver::new(ns, &channels)?);
             addresses.push(ns.address);
         }
-        let svc = FixedServers::new(Dispatcher::new(registry, configuration.dispatch), addresses);
+        // DnsRequest ─ FixedServers ─▶ ExchangeRequest ─ Edns ─ Exchange ─▶ Dispatcher
+        let svc = FixedServers::new(
+            EdnsRequest::new(
+                Exchange::new(Dispatcher::new(registry, configuration.dispatch)),
+                configuration.max_payload_len,
+            ),
+            addresses,
+        );
         Ok(Client {
-            inner: SharedService::new(DnsRequestMiddleware::new(svc)),
-            config,
+            inner: SharedService::new(svc),
         })
     }
 
@@ -147,16 +144,16 @@ impl Client {
     {
         Self {
             inner: SharedService::new(DnsCacheService::new(self.inner, cache)),
-            config: self.config,
         }
     }
 
     /// Build a client from an existing DNS service.
-    pub fn from_service(service: DnsService, max_payload_len: u16) -> Self {
-        Self {
-            inner: service,
-            config: Arc::new(ClientSettings { max_payload_len }),
-        }
+    /// Build a client from a service, used as is.
+    ///
+    /// The service is responsible for everything it needs, including EDNS:
+    /// add an [`EdnsRequest`](self::edns::EdnsRequest) layer to advertise a payload size.
+    pub fn from_service(service: DnsService) -> Self {
+        Self { inner: service }
     }
 
     /// Send a message, with options. We assume that the options have already been applied to the message.
@@ -184,16 +181,6 @@ impl Client {
 
         message.add_query(query);
         message.metadata.recursion_desired = options.recursion_desired;
-
-        // Extended dns
-        if options.use_edns {
-            message
-                .edns
-                .get_or_insert_with(Edns::new)
-                .set_max_payload(self.config.max_payload_len)
-                .set_version(0)
-                .set_dnssec_ok(options.edns_set_dnssec_ok);
-        }
 
         let request = DnsRequest::new(message, options).with_original_query(original_query);
         ClientResponseFuture(self.inner.clone().oneshot(request))
@@ -223,15 +210,6 @@ impl Client {
         // and that the Primary Zone Server can remove the Secondary from any retry queue for
         // this NOTIFY event.
         message.metadata.op_code = OpCode::Notify;
-
-        // Extended dns
-        if options.use_edns {
-            message
-                .edns
-                .get_or_insert_with(Edns::new)
-                .set_max_payload(self.config.max_payload_len)
-                .set_version(0);
-        }
 
         // add the query
         let mut query: Query = Query::new();
