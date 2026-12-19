@@ -20,7 +20,7 @@ use futures::future::BoxFuture;
 use walnut_proto::rr::Name;
 
 use super::DnsClientError;
-use super::nameserver::ServerRequest;
+use super::nameserver::{ServerRequest, TransportFilter};
 use crate::messages::{DnsRequest, DnsResponse};
 
 /// A request, and where to send it.
@@ -35,6 +35,9 @@ pub struct ExchangeRequest {
 
     /// The servers which may answer.
     pub servers: Vec<IpAddr>,
+
+    /// Which transports may carry the request.
+    pub transports: TransportFilter,
 }
 
 impl ExchangeRequest {
@@ -43,11 +46,17 @@ impl ExchangeRequest {
             request,
             zone: None,
             servers,
+            transports: TransportFilter::Any,
         }
     }
 
     pub fn with_zone(mut self, zone: Name) -> Self {
         self.zone = Some(zone);
+        self
+    }
+
+    pub fn with_transports(mut self, transports: TransportFilter) -> Self {
+        self.transports = transports;
         self
     }
 }
@@ -117,7 +126,7 @@ where
         let (message, _options) = request.request.into_parts();
         let future = self
             .inner
-            .call(ServerRequest::new(message, request.servers));
+            .call(ServerRequest::new(message, request.servers).with_transports(request.transports));
         Box::pin(async move { Ok(DnsResponse::from_message(future.await?)?) })
     }
 }

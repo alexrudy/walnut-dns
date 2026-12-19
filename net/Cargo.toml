@@ -55,7 +55,7 @@ features = [
 
 [dependencies.tokio]
 workspace = true
-features = ["rt", "rt-multi-thread", "net"]
+features = ["rt", "rt-multi-thread", "net", "time"]
 
 [dependencies.rustls]
 workspace = true

@@ -22,7 +22,9 @@ use tower::ServiceExt as _;
 use tracing::Instrument as _;
 use walnut_proto::op::Message;
 
-pub use self::config::{HealthConfig, NameserverConfig, TransportConfig, TransportPolicy};
+pub use self::config::{
+    HealthConfig, NameserverConfig, TransportConfig, TransportFilter, TransportPolicy,
+};
 pub use self::dispatch::{DispatchConfig, DispatchStrategy, Dispatcher, ServerRequest};
 use self::monitor::MonitoredConnection;
 pub use self::monitor::{PriorityTier, StatsSnapshot};
@@ -97,12 +99,16 @@ impl Nameserver {
         ));
     }
 
-    /// The channels this nameserver will try, in order, under its policy.
-    fn candidates(&self) -> Vec<&Slot> {
+    /// The channels this nameserver will try, in order, under its policy and
+    /// the request's `filter`.
+    fn candidates(&self, filter: TransportFilter) -> Vec<&Slot> {
         let mut candidates: Vec<&Slot> = self
             .slots
             .iter()
-            .filter(|slot| self.policy.allows(&slot.inner().endpoint().transport))
+            .filter(|slot| {
+                let transport = &slot.inner().endpoint().transport;
+                self.policy.allows(transport) && filter.allows(transport)
+            })
             .collect();
 
         // Failing transports go last, then the policy's preference, then the
@@ -121,7 +127,45 @@ impl Nameserver {
     }
 }
 
+/// A message for one nameserver, and which of its transports may carry it.
+#[derive(Debug, Clone)]
+pub struct NameserverRequest {
+    pub message: Message,
+    pub transports: TransportFilter,
+}
+
+impl NameserverRequest {
+    pub fn new(message: Message, transports: TransportFilter) -> Self {
+        Self {
+            message,
+            transports,
+        }
+    }
+}
+
+impl From<Message> for NameserverRequest {
+    fn from(message: Message) -> Self {
+        Self::new(message, TransportFilter::Any)
+    }
+}
+
 impl tower::Service<Message> for Nameserver {
+    type Response = Message;
+
+    type Error = DnsClientError;
+
+    type Future = NameserverFuture;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        tower::Service::<NameserverRequest>::poll_ready(self, cx)
+    }
+
+    fn call(&mut self, req: Message) -> Self::Future {
+        tower::Service::<NameserverRequest>::call(self, req.into())
+    }
+}
+
+impl tower::Service<NameserverRequest> for Nameserver {
     type Response = Message;
 
     type Error = DnsClientError;
@@ -132,9 +176,14 @@ impl tower::Service<Message> for Nameserver {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: Message) -> Self::Future {
+    fn call(&mut self, request: NameserverRequest) -> Self::Future {
+        let NameserverRequest {
+            message: req,
+            transports,
+        } = request;
         let addr = self.address();
-        let candidates: Vec<Slot> = self.candidates().into_iter().cloned().collect();
+        let request_timeout = self.health.request_timeout;
+        let candidates: Vec<Slot> = self.candidates(transports).into_iter().cloned().collect();
 
         NameserverFuture(Box::pin(async move {
             // A truncated UDP answer, held in case no stream transport can improve on it.
@@ -149,7 +198,17 @@ impl tower::Service<Message> for Nameserver {
 
                 let span =
                     tracing::info_span!("dns_request", dns.address=%addr, dns.protocol=%protocol);
-                let result = slot.oneshot(req.clone()).instrument(span).await;
+                let monitor = slot.monitor().clone();
+                let attempt = slot.oneshot(req.clone()).instrument(span);
+                // A timeout cancels the request, which records nothing by
+                // itself, so the failure is recorded here.
+                let result = match tokio::time::timeout(request_timeout, attempt).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        monitor.fail();
+                        Err(DnsClientError::Timeout)
+                    }
+                };
 
                 match result {
                     Ok(response)
@@ -200,6 +259,7 @@ mod tests {
     use crate::client::endpoint::Endpoint;
     use crate::messages::Protocol;
     use std::net::SocketAddr;
+    use std::time::Duration;
 
     fn addr() -> SocketAddr {
         "127.0.0.1:53".parse().unwrap()
@@ -215,7 +275,10 @@ mod tests {
     }
 
     fn order(ns: &Nameserver) -> Vec<Protocol> {
-        ns.candidates().iter().map(|s| *s.protocol()).collect()
+        ns.candidates(TransportFilter::Any)
+            .iter()
+            .map(|s| *s.protocol())
+            .collect()
     }
 
     #[tokio::test]
@@ -225,6 +288,28 @@ mod tests {
             vec![Endpoint::tcp(addr()), Endpoint::udp(addr())],
         );
         assert_eq!(order(&ns), [Protocol::Udp, Protocol::Tcp]);
+    }
+
+    #[tokio::test]
+    async fn stream_filter_excludes_udp_for_one_request() {
+        let ns = nameserver(
+            TransportPolicy::PlainFirst,
+            vec![Endpoint::udp(addr()), Endpoint::tcp(addr())],
+        );
+        let streams: Vec<_> = ns
+            .candidates(TransportFilter::StreamOnly)
+            .iter()
+            .map(|s| *s.protocol())
+            .collect();
+        assert_eq!(streams, [Protocol::Tcp]);
+        assert_eq!(order(&ns), [Protocol::Udp, Protocol::Tcp]);
+
+        let mut udp_only = nameserver(TransportPolicy::PlainFirst, vec![Endpoint::udp(addr())]);
+        let request = NameserverRequest::new(Message::query(), TransportFilter::StreamOnly);
+        let error = tower::Service::call(&mut udp_only, request)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DnsClientError::Unavailable(_)), "{error:?}");
     }
 
     #[tokio::test]
@@ -271,6 +356,67 @@ mod tests {
         let mut ns = nameserver(TransportPolicy::StreamOnly, vec![Endpoint::udp(addr())]);
         let error = ns.call(Message::query()).await.unwrap_err();
         assert!(matches!(error, DnsClientError::Unavailable(_)), "{error:?}");
+    }
+
+    /// A transport which never answers times out, is demoted, and the next one is used.
+    #[tokio::test]
+    async fn timeout_falls_back_and_demotes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+        use tower::Service;
+        use walnut_proto::op::MessageType;
+
+        let (udp, tcp) = loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)).await {
+                break (udp, tcp);
+            }
+        };
+        let server: SocketAddr = tcp.local_addr().unwrap();
+
+        // UDP: bound, but never answers. Keep the socket alive.
+        let _blackhole = udp;
+
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut len = [0u8; 2];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                    stream.read_exact(&mut buf).await.unwrap();
+                    let mut message = Message::from_vec(&buf).unwrap();
+                    message.metadata.message_type = MessageType::Response;
+                    let bytes = message.to_vec().unwrap();
+                    stream
+                        .write_all(&(bytes.len() as u16).to_be_bytes())
+                        .await
+                        .unwrap();
+                    stream.write_all(&bytes).await.unwrap();
+                });
+            }
+        });
+
+        let health = HealthConfig::default().with_request_timeout(Duration::from_millis(100));
+        let channels = ChannelManager::default();
+        let mut ns =
+            Nameserver::with_policy(server.ip(), TransportPolicy::PlainFirst).with_health(health);
+        for endpoint in [Endpoint::udp(server), Endpoint::tcp(server)] {
+            ns.push_channel(channels.connect(&endpoint).unwrap());
+        }
+
+        let started = std::time::Instant::now();
+        let mut request = Message::query();
+        request.metadata.id = 11;
+        let response = ns.call(request).await.unwrap();
+        assert_eq!(response.metadata.id, 11);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // The silent UDP transport is now behind TCP.
+        assert_eq!(order(&ns), [Protocol::Tcp, Protocol::Udp]);
     }
 
     /// A truncated UDP answer is retried over TCP.

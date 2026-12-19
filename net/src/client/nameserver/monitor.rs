@@ -359,7 +359,6 @@ impl ConnectionStats {
     }
 
     /// Record a failure: demote this channel, and penalize its round trip time.
-    #[cfg(test)]
     pub fn fail(&self) {
         self.priority.failed();
         self.roundtriptime.penalize();

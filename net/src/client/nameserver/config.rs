@@ -55,6 +55,28 @@ impl TransportPolicy {
     }
 }
 
+/// A restriction on the transports used for one request, in addition to the
+/// nameserver's own [`TransportPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportFilter {
+    /// Any transport the policy allows.
+    #[default]
+    Any,
+
+    /// Only stream transports (TCP, TLS, HTTPS). Responses over a stream are
+    /// not open to the off-path spoofing which UDP is.
+    StreamOnly,
+}
+
+impl TransportFilter {
+    pub fn allows(&self, transport: &Transport) -> bool {
+        match self {
+            TransportFilter::Any => true,
+            TransportFilter::StreamOnly => !matches!(transport, Transport::Udp),
+        }
+    }
+}
+
 /// How a nameserver reacts to a transport failing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -63,12 +85,19 @@ pub struct HealthConfig {
     /// before it is given another chance.
     #[serde(deserialize_with = "humantime_serde::deserialize")]
     pub failure_backoff: Duration,
+
+    /// How long to wait for a response over one transport, covering connecting
+    /// and handshaking as well as the response. A transport which times out is
+    /// treated as failed, and the nameserver moves on to its next one.
+    #[serde(deserialize_with = "humantime_serde::deserialize")]
+    pub request_timeout: Duration,
 }
 
 impl Default for HealthConfig {
     fn default() -> Self {
         Self {
             failure_backoff: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(2),
         }
     }
 }
@@ -76,6 +105,11 @@ impl Default for HealthConfig {
 impl HealthConfig {
     pub fn with_failure_backoff(mut self, backoff: Duration) -> Self {
         self.failure_backoff = backoff;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 }
@@ -188,10 +222,15 @@ transports = [{ transport = "udp" }]"#,
         let tuned: NameserverConfig = toml_edit::de::from_str(
             r#"address = "1.1.1.1"
 transports = [{ transport = "udp" }]
-health = { failure_backoff = "5s" }"#,
+health = { failure_backoff = "5s", request_timeout = "750ms" }"#,
         )
         .unwrap();
         assert_eq!(tuned.health.failure_backoff, Duration::from_secs(5));
+        assert_eq!(tuned.health.request_timeout, Duration::from_millis(750));
+        assert_eq!(
+            HealthConfig::default().request_timeout,
+            Duration::from_secs(2)
+        );
 
         let compound: HealthConfig =
             toml_edit::de::from_str(r#"failure_backoff = "1m 30s""#).unwrap();

@@ -19,7 +19,7 @@ use tower::ServiceExt;
 use tracing::Instrument as _;
 use walnut_proto::op::Message;
 
-use super::NameserverRegistry;
+use super::{NameserverRegistry, NameserverRequest, TransportFilter};
 use crate::client::DnsClientError;
 
 /// A message, and the servers which may answer it.
@@ -27,11 +27,22 @@ use crate::client::DnsClientError;
 pub struct ServerRequest {
     pub message: Message,
     pub servers: Vec<IpAddr>,
+    /// Which transports may carry the message.
+    pub transports: TransportFilter,
 }
 
 impl ServerRequest {
     pub fn new(message: Message, servers: Vec<IpAddr>) -> Self {
-        Self { message, servers }
+        Self {
+            message,
+            servers,
+            transports: TransportFilter::Any,
+        }
+    }
+
+    pub fn with_transports(mut self, transports: TransportFilter) -> Self {
+        self.transports = transports;
+        self
     }
 }
 
@@ -93,7 +104,7 @@ pub struct DispatchConfig {
 impl Default for DispatchConfig {
     fn default() -> Self {
         Self {
-            num_concurrent_requests: 1,
+            num_concurrent_requests: 2,
             attempt_delay: Duration::from_millis(150),
             strategy: DispatchStrategy::ConnectionStats,
         }
@@ -162,14 +173,21 @@ impl InnerDispatcher {
 
         for nameserver in nameservers {
             let span = tracing::info_span!("nameserver", conn.addr=%nameserver.address());
-            eyeballs.push(nameserver.oneshot(request.message.clone()).instrument(span));
+            eyeballs.push(
+                nameserver
+                    .oneshot(NameserverRequest::new(
+                        request.message.clone(),
+                        request.transports,
+                    ))
+                    .instrument(span),
+            );
         }
 
         match eyeballs.await {
             Ok(outcome) => Ok(outcome),
             Err(HappyEyeballsError::Error(client_error)) => Err(client_error),
             Err(HappyEyeballsError::NoProgress) => Err(DnsClientError::Closed),
-            Err(HappyEyeballsError::Timeout(_)) => Err(DnsClientError::Closed),
+            Err(HappyEyeballsError::Timeout(_)) => Err(DnsClientError::Timeout),
             Err(other) => Err(DnsClientError::Unavailable(other.to_string())),
         }
     }
@@ -177,6 +195,13 @@ impl InnerDispatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn defaults_hedge_across_two_servers() {
+        let config = DispatchConfig::default();
+        assert_eq!(config.num_concurrent_requests, 2);
+        assert_eq!(config.attempt_delay, Duration::from_millis(150));
+    }
+
     #[test]
     fn attempt_delay_is_human_readable() {
         let config: DispatchConfig =

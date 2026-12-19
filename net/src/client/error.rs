@@ -30,6 +30,14 @@ pub enum DnsClientError {
     #[error("Connection closed")]
     Closed,
 
+    #[error("Request timed out")]
+    Timeout,
+
+    #[error(
+        "Response did not preserve the case of the query name: sent {sent}, received {received}"
+    )]
+    CaseMismatch { sent: String, received: String },
+
     #[error("Unavailalbe: {0}")]
     Unavailable(String),
 
@@ -52,6 +60,7 @@ impl DnsClientError {
                 | DnsClientError::Protocol(_)
                 | DnsClientError::Service(_)
                 | DnsClientError::Closed
+                | DnsClientError::Timeout
                 | DnsClientError::Unavailable(_)
         )
     }
