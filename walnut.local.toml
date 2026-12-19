@@ -8,5 +8,5 @@ transports = [{ transport = "tcp" }, { transport = "udp" }]
 
 
 
-[pool]
+[dispatch]
 num_concurrent_requests = 2

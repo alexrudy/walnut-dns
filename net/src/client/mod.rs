@@ -19,7 +19,9 @@ pub use self::error::DnsClientError;
 #[cfg(feature = "h2")]
 pub use self::http::{DnsOverHttp, DnsOverHttpLayer, DnsOverHttpsFuture};
 pub use self::messages::{DnsRequestLayer, DnsRequestMiddleware, ResponseAdapter};
-use self::nameserver::{Nameserver, NameserverConfig, Pool, PoolConfig};
+use self::nameserver::{
+    DispatchConfig, Dispatcher, FixedServers, Nameserver, NameserverConfig, NameserverRegistry,
+};
 pub use self::udp::{
     DnsUdpConnection, DnsUdpConnectionConfiguration, DnsUdpProtocol, DnsUdpTransport,
 };
@@ -41,8 +43,8 @@ pub struct ClientConfiguration {
     #[serde(default)]
     max_payload_len: u16,
     nameserver: Vec<NameserverConfig>,
-    #[serde(default)]
-    pool: PoolConfig,
+    #[serde(default, alias = "pool")]
+    dispatch: DispatchConfig,
     #[serde(default)]
     bind: BindSettings,
 }
@@ -61,7 +63,7 @@ impl Default for ClientConfiguration {
         ClientConfiguration {
             max_payload_len: 2048,
             nameserver: Vec::new(),
-            pool: PoolConfig::default(),
+            dispatch: DispatchConfig::default(),
             bind: BindSettings::default(),
         }
     }
@@ -119,12 +121,19 @@ impl Client {
         } else {
             ChannelManager::new(channels.settings().clone().with_bind(configuration.bind))
         };
-        let servers = configuration
-            .nameserver
-            .iter()
-            .map(|ns| Nameserver::new(ns, &channels))
-            .collect::<Result<Vec<_>, _>>()?;
-        let svc = Pool::new(servers, configuration.pool);
+        let registry = NameserverRegistry::new(channels.clone());
+        let mut addresses = Vec::with_capacity(configuration.nameserver.len());
+        for ns in &configuration.nameserver {
+            if registry.contains(ns.address) {
+                return Err(DnsClientError::Unavailable(format!(
+                    "nameserver {} is configured more than once",
+                    ns.address
+                )));
+            }
+            registry.insert(Nameserver::new(ns, &channels)?);
+            addresses.push(ns.address);
+        }
+        let svc = FixedServers::new(Dispatcher::new(registry, configuration.dispatch), addresses);
         Ok(Client {
             inner: SharedService::new(DnsRequestMiddleware::new(svc)),
             config,
