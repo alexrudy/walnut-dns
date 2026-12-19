@@ -183,7 +183,10 @@ impl tower::Service<Message> for DnsUdpConnection {
     }
 
     fn call(&mut self, req: Message) -> Self::Future {
-        DnsUdpConnectionFuture(self.connection.send((req, self.destination)))
+        DnsUdpConnectionFuture::new(
+            self.connection.send((req, self.destination)),
+            self.destination,
+        )
     }
 }
 
@@ -195,7 +198,10 @@ impl Connection<Message> for DnsUdpConnection {
     type Future = DnsUdpConnectionFuture;
 
     fn send_request(&mut self, request: Message) -> Self::Future {
-        DnsUdpConnectionFuture(self.connection.send((request, self.destination)))
+        DnsUdpConnectionFuture::new(
+            self.connection.send((request, self.destination)),
+            self.destination,
+        )
     }
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.connection
@@ -221,24 +227,52 @@ impl PoolableConnection<Message> for DnsUdpConnection {
     }
 }
 
+/// A response from a UDP server.
+///
+/// Responses are matched to requests by ID, which an attacker who can send
+/// datagrams to the socket might guess. A response which did not come from the
+/// address the request was sent to is refused.
 #[derive(Debug)]
 #[pin_project::pin_project]
 #[allow(clippy::type_complexity)]
-pub struct DnsUdpConnectionFuture(
+pub struct DnsUdpConnectionFuture {
     #[pin]
-    ResponseFuture<
+    future: ResponseFuture<
         UdpFramed<DnsCodec<Message, Message>, Arc<UdpSocket>>,
         (Message, SocketAddr),
         (Message, SocketAddr),
     >,
-);
+    destination: SocketAddr,
+}
+
+impl DnsUdpConnectionFuture {
+    #[allow(clippy::type_complexity)]
+    fn new(
+        future: ResponseFuture<
+            UdpFramed<DnsCodec<Message, Message>, Arc<UdpSocket>>,
+            (Message, SocketAddr),
+            (Message, SocketAddr),
+        >,
+        destination: SocketAddr,
+    ) -> Self {
+        Self {
+            future,
+            destination,
+        }
+    }
+}
 
 impl Future for DnsUdpConnectionFuture {
     type Output = Result<Message, DnsClientError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match ready!(self.project().0.poll(cx)) {
-            Ok((response, _)) => Poll::Ready(Ok(response)),
+        let this = self.project();
+        match ready!(this.future.poll(cx)) {
+            Ok((response, source)) if source == *this.destination => Poll::Ready(Ok(response)),
+            Ok((_, source)) => Poll::Ready(Err(DnsClientError::InvalidResponse(format!(
+                "response from {source}, but the request was sent to {}",
+                this.destination
+            )))),
             Err(error) => Poll::Ready(Err(DnsClientError::Protocol(error.into()))),
         }
     }
