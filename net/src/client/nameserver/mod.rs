@@ -7,8 +7,9 @@
 //! response over a stream transport.
 
 mod config;
+mod dispatch;
 mod monitor;
-mod pool;
+mod registry;
 
 use std::{
     net::IpAddr,
@@ -22,8 +23,11 @@ use tracing::Instrument as _;
 use walnut_proto::op::Message;
 
 pub use self::config::{NameserverConfig, TransportConfig, TransportPolicy};
+pub use self::dispatch::{
+    DispatchConfig, DispatchStrategy, Dispatcher, FixedServers, ServerRequest,
+};
 use self::monitor::{ConnectionStats, MonitoredConnection};
-pub use self::pool::{Pool, PoolConfig};
+pub use self::registry::{NameserverProfile, NameserverRegistry};
 
 use super::DnsClientError;
 use super::channel::{Channel, ChannelManager};
