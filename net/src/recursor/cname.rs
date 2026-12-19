@@ -166,9 +166,7 @@ mod future {
         rr::{RData, RecordType},
     };
 
-    use crate::{
-        authority::LookupError, lookup::QueryLookup, messages::DnsQuery,
-    };
+    use crate::{authority::LookupError, lookup::QueryLookup, messages::DnsQuery};
 
     use super::resolve_cname;
 

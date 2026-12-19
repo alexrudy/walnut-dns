@@ -35,9 +35,13 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 #[cfg(feature = "tls")]
 use walnut_dns::client::DnsRequestMiddleware;
-use walnut_dns::client::nameserver::{ConnectionConfig, NameserverConfig};
 #[cfg(feature = "tls")]
-use walnut_dns::client::nameserver::{NameServerConnection, Nameserver};
+use walnut_dns::client::channel::{ChannelManager, ChannelSettings};
+#[cfg(feature = "tls")]
+use walnut_dns::client::endpoint::{Endpoint, TlsAuth};
+#[cfg(feature = "tls")]
+use walnut_dns::client::nameserver::Nameserver;
+use walnut_dns::client::nameserver::{NameserverConfig, TransportConfig};
 use walnut_dns::client::{Client, ClientConfiguration};
 use walnut_dns::messages::server::Decoded;
 use walnut_dns::server::stream::DnsOverStream;
@@ -399,8 +403,7 @@ async fn test_server_www_https() {
 }
 
 async fn lazy_udp_client(addr: SocketAddr) -> Client {
-    let mut conn_config = ConnectionConfig::udp();
-    conn_config.port = addr.port();
+    let conn_config = TransportConfig::udp().with_port(addr.port());
     let ns = NameserverConfig::single(addr.ip(), conn_config);
     let cfg = ClientConfiguration::from(ns);
 
@@ -408,8 +411,7 @@ async fn lazy_udp_client(addr: SocketAddr) -> Client {
 }
 
 async fn lazy_tcp_client(addr: SocketAddr) -> Client {
-    let mut conn_config = ConnectionConfig::tcp();
-    conn_config.port = addr.port();
+    let conn_config = TransportConfig::tcp().with_port(addr.port());
     let ns = NameserverConfig::single(addr.ip(), conn_config);
     let cfg = ClientConfiguration::from(ns);
 
@@ -437,16 +439,13 @@ async fn lazy_tls_client(
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
-    let conn = NameServerConnection::build_tls(
-        ipaddr,
-        Default::default(),
-        Arc::new(config),
-        dns_name.into(),
-        None,
-    );
+    let channels = ChannelManager::new(ChannelSettings::default().with_tls(Arc::new(config)));
+    let conn = channels
+        .connect(&Endpoint::tls(ipaddr, TlsAuth::Verify(dns_name.into())))
+        .unwrap();
 
     let mut ns = Nameserver::empty(ipaddr.ip());
-    ns.push_connection(conn);
+    ns.push_channel(conn);
 
     let svc = SharedService::new(DnsRequestMiddleware::new(ns));
 
@@ -469,17 +468,17 @@ async fn lazy_https_client(
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
-    let conn = NameServerConnection::build_https(
-        ipaddr,
-        Default::default(),
-        Arc::new(config),
-        dns_name.into(),
-        "/dns-query".into(),
-        None,
-    );
+    let channels = ChannelManager::new(ChannelSettings::default().with_tls(Arc::new(config)));
+    let conn = channels
+        .connect(&Endpoint::https(
+            ipaddr,
+            TlsAuth::Verify(dns_name.into()),
+            "/dns-query",
+        ))
+        .unwrap();
 
     let mut ns = Nameserver::empty(ipaddr.ip());
-    ns.push_connection(conn);
+    ns.push_channel(conn);
 
     let svc = SharedService::new(DnsRequestMiddleware::new(ns));
 
