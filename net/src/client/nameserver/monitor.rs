@@ -405,6 +405,11 @@ impl ConnectionStats {
         self.priority.get()
     }
 
+    /// Record a failure, demoting this connection below healthy ones.
+    pub fn fail(&self) {
+        self.priority.failed();
+    }
+
     pub fn srtt(&self) -> Duration {
         Duration::from_millis(self.roundtriptime.current() as u64)
     }

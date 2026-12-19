@@ -1,5 +1,4 @@
 use std::fmt;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -15,6 +14,7 @@ use crate::cache::{DnsCache, DnsCacheService};
 use crate::messages::{DnsRequest, DnsRequestOptions, DnsResponse};
 use walnut_proto::rr::RecordSet;
 
+use self::channel::{BindSettings, ChannelManager, ChannelSettings};
 pub use self::error::DnsClientError;
 #[cfg(feature = "h2")]
 pub use self::http::{DnsOverHttp, DnsOverHttpLayer, DnsOverHttpsFuture};
@@ -24,6 +24,8 @@ pub use self::udp::{
     DnsUdpConnection, DnsUdpConnectionConfiguration, DnsUdpProtocol, DnsUdpTransport,
 };
 
+pub mod channel;
+pub mod endpoint;
 mod error;
 #[cfg(any(feature = "h2-ring", feature = "h2-aws-lc"))]
 mod http;
@@ -42,7 +44,7 @@ pub struct ClientConfiguration {
     #[serde(default)]
     pool: PoolConfig,
     #[serde(default)]
-    bind: Option<IpAddr>,
+    bind: BindSettings,
 }
 
 impl From<NameserverConfig> for ClientConfiguration {
@@ -60,7 +62,7 @@ impl Default for ClientConfiguration {
             max_payload_len: 2048,
             nameserver: Vec::new(),
             pool: PoolConfig::default(),
-            bind: None,
+            bind: BindSettings::default(),
         }
     }
 }
@@ -86,24 +88,50 @@ pub struct Client {
 }
 
 impl Client {
+    /// Build a client from configuration.
+    ///
+    /// # Panics
+    /// If the configuration cannot be built, see [`Client::try_new`].
     pub fn new(configuration: ClientConfiguration) -> Client {
+        Self::try_new(configuration).expect("invalid client configuration")
+    }
+
+    /// Build a client from configuration.
+    pub fn try_new(configuration: ClientConfiguration) -> Result<Client, DnsClientError> {
+        Self::with_channels(
+            configuration,
+            ChannelManager::new(ChannelSettings::default()),
+        )
+    }
+
+    /// Build a client from configuration, using `channels` to connect to nameservers.
+    ///
+    /// The bind address in the configuration is applied on top of the settings of `channels`.
+    pub fn with_channels(
+        configuration: ClientConfiguration,
+        channels: ChannelManager,
+    ) -> Result<Client, DnsClientError> {
         let config = Arc::new(ClientSettings {
             max_payload_len: configuration.max_payload_len,
         });
-        let svc = Pool::new(
-            configuration
-                .nameserver
-                .into_iter()
-                .map(|ns| Nameserver::new(ns, configuration.bind))
-                .collect(),
-            configuration.pool,
-        );
-        Client {
+        let channels = if configuration.bind.is_empty() {
+            channels
+        } else {
+            ChannelManager::new(channels.settings().clone().with_bind(configuration.bind))
+        };
+        let servers = configuration
+            .nameserver
+            .iter()
+            .map(|ns| Nameserver::new(ns, &channels))
+            .collect::<Result<Vec<_>, _>>()?;
+        let svc = Pool::new(servers, configuration.pool);
+        Ok(Client {
             inner: SharedService::new(DnsRequestMiddleware::new(svc)),
             config,
-        }
+        })
     }
 
+    /// Returns a new client with the given cache enabled.
     pub fn with_cache<C>(self, cache: C) -> Self
     where
         C: DnsCache + Clone + Send + Sync + 'static,
@@ -114,6 +142,7 @@ impl Client {
         }
     }
 
+    /// Build a client from an existing DNS service.
     pub fn from_service(service: DnsService, max_payload_len: u16) -> Self {
         Self {
             inner: service,

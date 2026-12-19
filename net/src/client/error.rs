@@ -40,6 +40,23 @@ pub enum DnsClientError {
     CNameLimitExceeded(usize),
 }
 
+impl DnsClientError {
+    /// Did the request fail because of the transport, rather than because of the server's answer?
+    ///
+    /// A well-formed answer from the server (even an error response) will not
+    /// change by asking again, but a failed transport may succeed over another one.
+    pub fn is_transport_failure(&self) -> bool {
+        matches!(
+            self,
+            DnsClientError::Transport(_)
+                | DnsClientError::Protocol(_)
+                | DnsClientError::Service(_)
+                | DnsClientError::Closed
+                | DnsClientError::Unavailable(_)
+        )
+    }
+}
+
 impl From<CodecError> for DnsClientError {
     fn from(value: CodecError) -> Self {
         match value {

@@ -12,7 +12,8 @@ use walnut_dns::{
     SqliteStore, ZoneInfo,
     authority::Records,
     catalog::{CatalogManager as _, CatalogStore as _},
-    client::nameserver::{ConnectionConfig, Nameserver, NameserverConfig, ProtocolConfig},
+    client::channel::{ChannelManager, ChannelSettings},
+    client::nameserver::{Nameserver, NameserverConfig, TransportConfig},
     notify::{NotifyConfig, NotifyManager},
 };
 
@@ -173,6 +174,7 @@ fn manage() -> Result<(), ()> {
             let empty = matches.get_flag("empty");
 
             let connections = parse_protocol_matches(matches);
+            let timeout = matches.get_one::<u64>("timeout").copied();
 
             if connections.is_empty() {
                 eprintln!("{no_connections_error}");
@@ -188,6 +190,7 @@ fn manage() -> Result<(), ()> {
                 bind,
                 &servers,
                 connections,
+                timeout,
             ) {
                 Ok(_) => {}
                 Err(error) => {
@@ -225,44 +228,26 @@ fn load_zone_to_db(
     })
 }
 
-fn parse_protocol_matches(matches: &clap::ArgMatches) -> Vec<ConnectionConfig> {
+fn parse_protocol_matches(matches: &clap::ArgMatches) -> Vec<TransportConfig> {
     let mut connections = Vec::new();
-
-    let timeout = matches.get_one::<u64>("timeout").copied();
 
     fn simple_occurences(
         matches: &clap::ArgMatches,
         id: &str,
-        protocol: ProtocolConfig,
-        timeout: Option<u64>,
-    ) -> Vec<ConnectionConfig> {
+        transport: TransportConfig,
+    ) -> Vec<TransportConfig> {
         let mut connections = Vec::new();
         if let Some(occurences) = matches.get_occurrences(id) {
             for mut occurence in occurences {
                 let port = occurence.next().unwrap_or(&53);
-
-                connections.push(ConnectionConfig {
-                    protocol: protocol.clone(),
-                    port: *port,
-                    timeout,
-                });
+                connections.push(transport.clone().with_port(*port));
             }
         }
         connections
     }
 
-    connections.extend(simple_occurences(
-        matches,
-        "udp",
-        ProtocolConfig::Udp,
-        timeout,
-    ));
-    connections.extend(simple_occurences(
-        matches,
-        "tcp",
-        ProtocolConfig::Tcp,
-        timeout,
-    ));
+    connections.extend(simple_occurences(matches, "udp", TransportConfig::udp()));
+    connections.extend(simple_occurences(matches, "tcp", TransportConfig::tcp()));
 
     #[allow(unused_variables)]
     if let Some(occurences) = matches.get_occurrences::<String>("tls") {
@@ -287,13 +272,8 @@ fn parse_protocol_matches(matches: &clap::ArgMatches) -> Vec<ConnectionConfig> {
                     853
                 };
 
-                connections.push(ConnectionConfig {
-                    protocol: ProtocolConfig::Tls {
-                        server_name: name.clone().into_boxed_str(),
-                    },
-                    port,
-                    timeout,
-                });
+                connections
+                    .push(TransportConfig::tls(name.clone().into_boxed_str()).with_port(port));
             }
         }
 
@@ -331,14 +311,13 @@ fn parse_protocol_matches(matches: &clap::ArgMatches) -> Vec<ConnectionConfig> {
                     443
                 };
 
-                connections.push(ConnectionConfig {
-                    protocol: ProtocolConfig::Https {
-                        server_name: name.clone().into_boxed_str(),
-                        endpoint: endpoint.clone().into_boxed_str(),
-                    },
-                    port,
-                    timeout,
-                });
+                connections.push(
+                    TransportConfig::https(
+                        name.clone().into_boxed_str(),
+                        endpoint.clone().into_boxed_str(),
+                    )
+                    .with_port(port),
+                );
             }
         }
         #[cfg(not(all(feature = "h2", feature = "tls")))]
@@ -359,7 +338,8 @@ fn notify_servers(
     empty: bool,
     bind: Option<IpAddr>,
     servers: &[IpAddr],
-    connections: Vec<ConnectionConfig>,
+    connections: Vec<TransportConfig>,
+    timeout: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -377,20 +357,21 @@ fn notify_servers(
             return Err(format!("Zone {origin} not found").into());
         };
 
+        let channels = ChannelManager::new(
+            ChannelSettings::default()
+                .with_bind_address(bind)
+                .with_idle_timeout(timeout.map(std::time::Duration::from_secs)),
+        );
         let nameservers = servers
             .iter()
             .copied()
             .map(|address| {
                 Nameserver::new(
-                    NameserverConfig {
-                        address,
-                        connections: connections.clone(),
-                        policy: Default::default(),
-                    },
-                    bind,
+                    &NameserverConfig::new(address, connections.clone(), Default::default()),
+                    &channels,
                 )
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let mut notify = NotifyManager::new(nameservers, NotifyConfig::default());
 
         if empty {
