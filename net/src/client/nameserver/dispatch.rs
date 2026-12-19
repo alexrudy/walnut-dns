@@ -35,41 +35,6 @@ impl ServerRequest {
     }
 }
 
-/// Supplies the same servers for every message, adapting a [`Dispatcher`] to a plain
-/// `Message` service for stub clients and forwarders.
-#[derive(Debug, Clone)]
-pub struct FixedServers<S> {
-    inner: S,
-    servers: Arc<[IpAddr]>,
-}
-
-impl<S> FixedServers<S> {
-    pub fn new(inner: S, servers: impl Into<Arc<[IpAddr]>>) -> Self {
-        Self {
-            inner,
-            servers: servers.into(),
-        }
-    }
-}
-
-impl<S> tower::Service<Message> for FixedServers<S>
-where
-    S: tower::Service<ServerRequest>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, message: Message) -> Self::Future {
-        self.inner
-            .call(ServerRequest::new(message, self.servers.to_vec()))
-    }
-}
-
 /// Races a request across nameservers.
 #[derive(Debug, Clone)]
 pub struct Dispatcher {
@@ -267,24 +232,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.metadata.id, 42);
-    }
-
-    #[tokio::test]
-    async fn fixed_servers_supplies_the_server_list() {
-        let server = echo_server().await;
-        let channels = ChannelManager::default();
-
-        let registry = NameserverRegistry::new(channels.clone());
-        let mut nameserver = Nameserver::empty(server.ip());
-        nameserver.push_channel(channels.connect(&Endpoint::udp(server)).unwrap());
-        registry.insert(nameserver);
-
-        let dispatcher = Dispatcher::new(registry, DispatchConfig::default());
-        let mut stub = FixedServers::new(dispatcher, vec![server.ip()]);
-
-        let mut message = Message::query();
-        message.metadata.id = 9;
-        assert_eq!(stub.call(message).await.unwrap().metadata.id, 9);
     }
 
     #[tokio::test]
