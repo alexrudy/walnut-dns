@@ -7,6 +7,9 @@
 //! responsible for deriving it with [`DnsQuery::child`], which deepens the
 //! context and shares the query budget.
 
+use walnut_proto::op::ResponseCode;
+
+use crate::authority::LookupError;
 use crate::messages::{DnsQuery, ResolveContext};
 
 /// A request which carries a [`ResolveContext`].
@@ -112,6 +115,24 @@ impl<E> LimitError<E> {
             LimitError::Service(e) => Some(e),
             LimitError::CountExceeded(_) => None,
         }
+    }
+}
+
+/// Exceeding a limit is a SERVFAIL to the client.
+impl From<RecursionError<LookupError>> for LookupError {
+    fn from(error: RecursionError<LookupError>) -> Self {
+        error
+            .into_inner()
+            .unwrap_or(LookupError::ResponseCode(ResponseCode::ServFail))
+    }
+}
+
+/// Exceeding a limit is a SERVFAIL to the client.
+impl From<LimitError<LookupError>> for LookupError {
+    fn from(error: LimitError<LookupError>) -> Self {
+        error
+            .into_inner()
+            .unwrap_or(LookupError::ResponseCode(ResponseCode::ServFail))
     }
 }
 

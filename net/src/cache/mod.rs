@@ -36,10 +36,12 @@ use walnut_proto::op::Query;
 
 use crate::database::Result;
 
+pub use self::answer::{AnswerCache, AnswerCacheLayer};
 pub use self::config::CacheConfig;
 pub use self::service::{DnsCacheLayer, DnsCacheService};
 pub use crate::lookup::{CacheTimestamp, QueryLookup};
 
+mod answer;
 mod config;
 mod lookup;
 mod service;

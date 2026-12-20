@@ -99,6 +99,14 @@ where
         let config = self.config;
         let attempts = config.attempts.max(1);
 
+        // Never wait past the resolution's own deadline.
+        let timeout = match request.deadline {
+            Some(deadline) => config
+                .timeout
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            None => config.timeout,
+        };
+
         let exchange = async move {
             let mut last_error = DnsClientError::Timeout;
             for attempt in 1..=attempts {
@@ -115,7 +123,7 @@ where
         };
 
         Box::pin(async move {
-            tokio::time::timeout(config.timeout, exchange)
+            tokio::time::timeout(timeout, exchange)
                 .await
                 .unwrap_or(Err(DnsClientError::Timeout))
         })
@@ -172,6 +180,23 @@ mod tests {
             }
         });
         (service, calls)
+    }
+
+    #[tokio::test]
+    async fn never_waits_past_the_request_deadline() {
+        let service = service_fn(|_: ExchangeRequest| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok::<_, DnsClientError>(response())
+        });
+        let mut retry = Retry::new(service, RetryConfig::new(2, Duration::from_secs(60)));
+        let deadline = std::time::Instant::now() + Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        let error = retry
+            .call(request().with_deadline(Some(deadline)))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DnsClientError::Timeout), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
