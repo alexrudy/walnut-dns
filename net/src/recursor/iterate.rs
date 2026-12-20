@@ -28,7 +28,7 @@ use crate::authority::LookupError;
 use crate::client::DnsClientError;
 use crate::client::exchange::ExchangeRequest;
 use crate::lookup::QueryLookup;
-use crate::messages::{DnsQuery, DnsRequest, DnsRequestOptions, DnsResponse};
+use crate::messages::{DnsQuery, DnsRequest, DnsRequestOptions, DnsResponse, ResolveContext};
 
 /// Tunables for the iteration loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +44,14 @@ pub struct RecursorConfig {
     pub servers_per_zone: usize,
     /// Set the DO bit on upstream queries.
     pub dnssec_ok: bool,
+    /// Reveal the query name to each zone one label at a time (RFC 9156),
+    /// so a server only learns the part of the name it is responsible for.
+    /// This is the "relaxed" mode: a server which misbehaves for the
+    /// shortened name is asked for the full name instead.
+    pub qname_minimisation: bool,
+    /// Most shortened queries sent for one resolution, after which the rest
+    /// of the name is sent at once (RFC 9156 suggests 10).
+    pub max_minimised: usize,
 }
 
 impl Default for RecursorConfig {
@@ -53,6 +61,8 @@ impl Default for RecursorConfig {
             max_queries: 64,
             servers_per_zone: 3,
             dnssec_ok: false,
+            qname_minimisation: true,
+            max_minimised: 10,
         }
     }
 }
@@ -76,6 +86,12 @@ enum Outcome {
     Done(QueryLookup),
     /// Descend to a more specific zone.
     Referral(Delegation),
+    /// A shortened query showed nothing new: ask the same servers about the
+    /// next label.
+    Continue,
+    /// A shortened query got an answer which is no use (NXDOMAIN for an empty
+    /// non-terminal, say): ask for the full name instead.
+    Fallback(String),
     /// The server was no help; try another.
     Lame(String),
 }
@@ -185,6 +201,12 @@ where
             }
         };
 
+        let qname = query.name().clone();
+        let qlabels = usize::from(qname.num_labels());
+        let mut minimising = self.config.qname_minimisation;
+        let mut minimised = 0;
+        // How many labels of the name the servers of this zone get to see next.
+        let mut reveal = usize::from(delegation.zone.num_labels()) + 1;
         let mut referrals = 0;
         loop {
             if ctx.expired() {
@@ -203,7 +225,17 @@ where
             }
             addrs.shuffle(&mut rand::rng());
 
+            // Either the whole question, or just enough of the name to find
+            // the next zone cut.
+            let shortened = minimising && minimised < self.config.max_minimised && reveal < qlabels;
+            let asked = if shortened {
+                Query::query(qname.trim_to(reveal), RecordType::NS)
+            } else {
+                query.query().clone()
+            };
+
             let mut next = None;
+            let mut step = None;
             for servers in addrs.chunks(self.config.servers_per_zone.max(1)) {
                 if ctx.expired() {
                     debug!("resolution deadline passed");
@@ -214,9 +246,13 @@ where
                     return Err(servfail());
                 }
 
-                let request = exchange_request(&query, &delegation.zone, servers, &self.config);
+                let request =
+                    exchange_request(&asked, &delegation.zone, servers, &self.config, &ctx);
                 let outcome = match self.exchange.ready().await {
                     Ok(exchange) => match exchange.call(request).await {
+                        Ok(response) if shortened => {
+                            classify_shortened(&delegation.zone, asked.name(), response, now)
+                        }
                         Ok(response) => classify(&delegation.zone, query.query(), response, now),
                         Err(error) => Outcome::Lame(error.to_string()),
                     },
@@ -229,26 +265,53 @@ where
                         next = Some(referral);
                         break;
                     }
+                    Outcome::Continue | Outcome::Fallback(_) => {
+                        step = Some(outcome);
+                        break;
+                    }
                     Outcome::Lame(reason) => {
                         debug!(zone = %delegation.zone, ?servers, reason, "server did not help");
                     }
                 }
             }
 
-            let Some(referral) = next else {
-                return Err(servfail());
-            };
+            if let Some(referral) = next {
+                referrals += 1;
+                if referrals > self.config.max_referrals {
+                    debug!("too many referrals");
+                    return Err(servfail());
+                }
+                trace!(from = %delegation.zone, to = %referral.zone, "following referral");
+                if shortened {
+                    minimised += 1;
+                }
+                if let Err(error) = self.delegations.insert(&referral, now).await {
+                    warn!(%error, "could not cache delegation");
+                }
+                reveal = usize::from(referral.zone.num_labels()) + 1;
+                delegation = referral;
+                continue;
+            }
 
-            referrals += 1;
-            if referrals > self.config.max_referrals {
-                debug!("too many referrals");
-                return Err(servfail());
+            match step {
+                Some(Outcome::Continue) => {
+                    minimised += 1;
+                    reveal += 1;
+                }
+                // Every server failed the shortened query, or one gave an
+                // answer which cannot be trusted to mean what it says: the
+                // full name is the only way to find out. It costs privacy for
+                // the rest of this resolution, not correctness.
+                Some(Outcome::Fallback(reason)) => {
+                    debug!(zone = %delegation.zone, reason, "asking for the full name");
+                    minimising = false;
+                }
+                _ if shortened => {
+                    debug!(zone = %delegation.zone, "shortened query failed, asking for the full name");
+                    minimising = false;
+                }
+                _ => return Err(servfail()),
             }
-            trace!(from = %delegation.zone, to = %referral.zone, "following referral");
-            if let Err(error) = self.delegations.insert(&referral, now).await {
-                warn!(%error, "could not cache delegation");
-            }
-            delegation = referral;
         }
     }
 
@@ -295,15 +358,16 @@ where
 
 /// The request for one hop: recursion is not desired, we are the recursor.
 fn exchange_request(
-    query: &DnsQuery,
+    query: &Query,
     zone: &Name,
     servers: &[IpAddr],
     config: &RecursorConfig,
+    context: &ResolveContext,
 ) -> ExchangeRequest {
     let mut message = Message::query();
     message.metadata.id = rand::random();
     message.metadata.recursion_desired = false;
-    message.add_query(query.query().clone());
+    message.add_query(query.clone());
 
     let options = DnsRequestOptions {
         use_edns: true,
@@ -314,7 +378,7 @@ fn exchange_request(
     };
     ExchangeRequest::new(DnsRequest::new(message, options), servers.to_vec())
         .with_zone(zone.clone())
-        .with_deadline(query.context().deadline())
+        .with_deadline(context.deadline())
 }
 
 /// Decide what a reply from a server for `zone` means.
@@ -338,6 +402,43 @@ fn classify(zone: &Name, query: &Query, response: DnsResponse, now: Timestamp) -
         return done(query, response);
     }
     Outcome::Lame("neither an answer, a referral nor an authoritative negative".into())
+}
+
+/// Decide what a reply to a shortened (NS) query for `asked` means.
+///
+/// Only a referral moves us down. A reply which shows `asked` is not a zone
+/// cut (an authoritative NODATA, or an NS set from the zone we already asked)
+/// lets us continue with the next label. Anything else is not to be relied on.
+fn classify_shortened(zone: &Name, asked: &Name, response: DnsResponse, now: Timestamp) -> Outcome {
+    match response.response_code {
+        ResponseCode::NoError => {}
+        // RFC 8020 says nothing exists below an NXDOMAIN, but plenty of
+        // servers send one for an empty non-terminal.
+        ResponseCode::NXDomain => return Outcome::Fallback("NXDOMAIN for a shortened name".into()),
+        code => return Outcome::Lame(format!("response code {code}")),
+    }
+
+    if response.answers.is_empty() {
+        if let Some(referral) = referral(zone, asked, &response, now) {
+            return Outcome::Referral(referral);
+        }
+        return if response.authoritative || response.negative_ttl().is_some() {
+            Outcome::Continue
+        } else {
+            Outcome::Lame("neither a referral nor an authoritative negative".into())
+        };
+    }
+
+    if response
+        .answers
+        .iter()
+        .any(|r| r.record_type() == RecordType::NS)
+    {
+        // The same servers are authoritative for a child zone too.
+        Outcome::Continue
+    } else {
+        Outcome::Fallback("unexpected answer to a shortened query".into())
+    }
 }
 
 fn done(query: &Query, response: DnsResponse) -> Outcome {
@@ -571,7 +672,33 @@ pub(crate) mod tests {
     pub(crate) fn config() -> RecursorConfig {
         RecursorConfig {
             servers_per_zone: 1,
+            qname_minimisation: false,
             ..Default::default()
+        }
+    }
+
+    fn minimising() -> RecursorConfig {
+        RecursorConfig {
+            qname_minimisation: true,
+            ..config()
+        }
+    }
+
+    /// What was asked of whom, as `server type name`.
+    type Questions = Arc<Mutex<Vec<String>>>;
+
+    fn recording(
+        questions: &Questions,
+        handler: impl Fn(IpAddr, &Query) -> Reply + Clone + Send + 'static,
+    ) -> impl Fn(IpAddr, &Query) -> Reply + Clone + Send + 'static {
+        let log = questions.clone();
+        move |server, query| {
+            log.lock().push(format!(
+                "{server} {} {}",
+                query.query_type(),
+                query.name().to_lowercase()
+            ));
+            handler(server, query)
         }
     }
 
@@ -838,5 +965,196 @@ pub(crate) mod tests {
         let _ =
             tower::Service::call(&mut recursor, lookup("example.com.").with_context(context)).await;
         assert_eq!(*seen.lock(), [Some(deadline)]);
+    }
+
+    #[tokio::test]
+    async fn minimisation_reveals_one_label_per_zone() {
+        let questions: Questions = Default::default();
+        let (net, _) = network(recording(&questions, three_level));
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), minimising());
+
+        let result = tower::Service::call(&mut recursor, lookup("www.example.com."))
+            .await
+            .unwrap();
+        assert_eq!(result.answer_records().count(), 1);
+        // Root learns only "com", the com servers only "example.com", and
+        // only the zone's own server sees the whole name.
+        assert_eq!(
+            *questions.lock(),
+            [
+                "10.0.0.1 NS com.",
+                "10.0.1.1 NS example.com.",
+                "10.0.2.1 A www.example.com.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_minimisation_everyone_sees_the_name() {
+        let questions: Questions = Default::default();
+        let (net, _) = network(recording(&questions, three_level));
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), config());
+        tower::Service::call(&mut recursor, lookup("www.example.com."))
+            .await
+            .unwrap();
+        assert_eq!(
+            *questions.lock(),
+            [
+                "10.0.0.1 A www.example.com.",
+                "10.0.1.1 A www.example.com.",
+                "10.0.2.1 A www.example.com.",
+            ]
+        );
+    }
+
+    /// One server for a zone and its children: no referrals to follow.
+    fn cohosted(server: IpAddr, query: &Query) -> Reply {
+        assert_eq!(server.to_string(), ROOT);
+        let qname = query.name().to_lowercase().to_string();
+        match (qname.as_str(), query.query_type()) {
+            // `com.` is an empty non-terminal here.
+            ("com.", RecordType::NS) => nxdomain_nodata("."),
+            // `example.com.` is a zone served from the same place.
+            ("example.com.", RecordType::NS) => reply(|m| {
+                m.metadata.authoritative = true;
+                m.add_answer(Record::from_rdata(
+                    name("example.com."),
+                    ttl(),
+                    RData::NS(NS(name("ns.example.com."))),
+                ));
+            }),
+            ("www.example.com.", RecordType::A) => answer_a("www.example.com.", "192.0.2.80"),
+            _ => Reply::Silent,
+        }
+    }
+
+    fn nxdomain_nodata(zone: &str) -> Reply {
+        let zone = zone.to_string();
+        reply(move |m| {
+            m.metadata.authoritative = true;
+            m.add_authority(Record::from_rdata(
+                name(&zone),
+                ttl(),
+                RData::SOA(SOA::new(
+                    name("ns.root.test."),
+                    name("admin.root.test."),
+                    1,
+                    3600,
+                    600,
+                    86400,
+                    300,
+                )),
+            ));
+        })
+    }
+
+    #[tokio::test]
+    async fn minimisation_walks_down_through_the_same_servers() {
+        let questions: Questions = Default::default();
+        let (net, _) = network(recording(&questions, cohosted));
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), minimising());
+        let result = tower::Service::call(&mut recursor, lookup("www.example.com."))
+            .await
+            .unwrap();
+        assert_eq!(result.answer_records().count(), 1);
+        assert_eq!(
+            *questions.lock(),
+            [
+                "10.0.0.1 NS com.",
+                "10.0.0.1 NS example.com.",
+                "10.0.0.1 A www.example.com.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_which_breaks_on_short_names_is_asked_the_full_name() {
+        // NXDOMAIN for `com.` is wrong (it has children), but common.
+        let questions: Questions = Default::default();
+        let (net, _) = network(recording(&questions, |_, query| {
+            if query.name().num_labels() < 3 {
+                nxdomain(".")
+            } else {
+                answer_a("www.example.com.", "192.0.2.80")
+            }
+        }));
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), minimising());
+        let result = tower::Service::call(&mut recursor, lookup("www.example.com."))
+            .await
+            .unwrap();
+        assert_eq!(result.answer_records().count(), 1);
+        assert!(!result.is_nxdomain());
+        assert_eq!(
+            *questions.lock(),
+            ["10.0.0.1 NS com.", "10.0.0.1 A www.example.com."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_gets_one_more_try_with_the_full_name() {
+        let questions: Questions = Default::default();
+        let (net, _) = network(recording(&questions, |_, query| {
+            if query.query_type() == RecordType::NS {
+                Reply::Silent
+            } else {
+                answer_a("www.example.com.", "192.0.2.80")
+            }
+        }));
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), minimising());
+        let result = tower::Service::call(&mut recursor, lookup("www.example.com."))
+            .await
+            .unwrap();
+        assert_eq!(result.answer_records().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_genuine_nxdomain_for_the_full_name_still_ends_the_resolution() {
+        let (net, _) = network(|server, query| {
+            match (
+                server.to_string().as_str(),
+                query.name().to_lowercase().to_string().as_str(),
+            ) {
+                (ROOT, "com.") => referral_to("com.", &[("a.gtld.net.", Some(COM))]),
+                (COM, "example.com.") => {
+                    referral_to("example.com.", &[("ns1.example.com.", Some(EXAMPLE))])
+                }
+                (EXAMPLE, _) => nxdomain("example.com."),
+                _ => Reply::Silent,
+            }
+        });
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), minimising());
+        let result = tower::Service::call(&mut recursor, lookup("nope.example.com."))
+            .await
+            .unwrap();
+        assert!(result.is_nxdomain());
+    }
+
+    #[tokio::test]
+    async fn long_names_stop_being_minimised() {
+        let questions: Questions = Default::default();
+        let (net, _) = network(recording(&questions, |_, query| {
+            if query.query_type() == RecordType::NS {
+                nxdomain_nodata(".")
+            } else {
+                answer_a("a.b.c.d.e.f.example.com.", "192.0.2.1")
+            }
+        }));
+        let config = RecursorConfig {
+            max_minimised: 2,
+            ..minimising()
+        };
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), config);
+        tower::Service::call(&mut recursor, lookup("a.b.c.d.e.f.example.com."))
+            .await
+            .unwrap();
+        // Two shortened queries, then the whole name.
+        assert_eq!(
+            *questions.lock(),
+            [
+                "10.0.0.1 NS com.",
+                "10.0.0.1 NS example.com.",
+                "10.0.0.1 A a.b.c.d.e.f.example.com.",
+            ]
+        );
     }
 }

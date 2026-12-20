@@ -198,6 +198,7 @@ mod tests {
             roots(ROOT),
             RecursorConfig {
                 servers_per_zone: 1,
+                qname_minimisation: false,
                 ..Default::default()
             },
         );

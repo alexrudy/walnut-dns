@@ -9,8 +9,12 @@ use std::{
     collections::HashMap,
     future::{Ready, ready},
     net::IpAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
+    time::Instant,
 };
 
 use parking_lot::Mutex;
@@ -51,6 +55,29 @@ impl NameserverProfile {
     }
 }
 
+/// How many discovered nameservers a registry keeps by default.
+pub const DEFAULT_CAPACITY: usize = 4096;
+
+/// The registry's bookkeeping for one nameserver.
+#[derive(Debug)]
+struct Entry {
+    nameserver: Nameserver,
+    last_used: Instant,
+    /// Configured by the caller, rather than built from the profile on
+    /// demand. Pinned nameservers are never evicted.
+    pinned: bool,
+}
+
+/// A registry of nameservers by address.
+///
+/// Nameservers built from the profile (the ones discovered while recursing)
+/// are kept up to a capacity, and the least recently used are dropped to make
+/// room, so a resolver which talks to the whole internet does not grow
+/// without bound. Dropping a nameserver forgets what was learned about it
+/// (round trip times, failures) and closes its idle connections; requests in
+/// flight keep theirs until they finish. Nameservers inserted explicitly with
+/// [`insert`](Self::insert) are pinned: they are never evicted and do not
+/// count against the capacity.
 #[derive(Debug, Clone)]
 pub struct NameserverRegistry {
     inner: Arc<RegistryInner>,
@@ -60,7 +87,8 @@ pub struct NameserverRegistry {
 struct RegistryInner {
     channels: ChannelManager,
     profile: Option<NameserverProfile>,
-    servers: Mutex<HashMap<IpAddr, Nameserver>>,
+    capacity: AtomicUsize,
+    servers: Mutex<HashMap<IpAddr, Entry>>,
 }
 
 impl NameserverRegistry {
@@ -80,17 +108,31 @@ impl NameserverRegistry {
             inner: Arc::new(RegistryInner {
                 channels,
                 profile,
+                capacity: AtomicUsize::new(DEFAULT_CAPACITY),
                 servers: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    /// Register a nameserver, replacing any existing one at the same address.
-    pub fn insert(&self, nameserver: Nameserver) {
+    /// Keep at most `capacity` discovered nameservers (at least one).
+    pub fn with_capacity(self, capacity: usize) -> Self {
         self.inner
-            .servers
-            .lock()
-            .insert(nameserver.address(), nameserver);
+            .capacity
+            .store(capacity.max(1), Ordering::Relaxed);
+        self
+    }
+
+    /// Register a nameserver, replacing any existing one at the same address.
+    /// It is pinned: never evicted.
+    pub fn insert(&self, nameserver: Nameserver) {
+        self.inner.servers.lock().insert(
+            nameserver.address(),
+            Entry {
+                nameserver,
+                last_used: Instant::now(),
+                pinned: true,
+            },
+        );
     }
 
     pub fn contains(&self, address: IpAddr) -> bool {
@@ -108,8 +150,9 @@ impl NameserverRegistry {
     /// The nameserver at `address`.
     pub fn get(&self, address: IpAddr) -> Result<Nameserver, DnsClientError> {
         let mut servers = self.inner.servers.lock();
-        if let Some(nameserver) = servers.get(&address) {
-            return Ok(nameserver.clone());
+        if let Some(entry) = servers.get_mut(&address) {
+            entry.last_used = Instant::now();
+            return Ok(entry.nameserver.clone());
         }
 
         let Some(profile) = &self.inner.profile else {
@@ -121,7 +164,29 @@ impl NameserverRegistry {
         let config = NameserverConfig::new(address, profile.transports.clone(), profile.policy)
             .with_health(profile.health);
         let nameserver = Nameserver::new(&config, &self.inner.channels)?;
-        servers.insert(address, nameserver.clone());
+
+        // Make room first, so the newcomer is never the one evicted.
+        let capacity = self.inner.capacity.load(Ordering::Relaxed);
+        while servers.values().filter(|e| !e.pinned).count() >= capacity {
+            let oldest = servers
+                .iter()
+                .filter(|(_, e)| !e.pinned)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(address, _)| *address);
+            match oldest {
+                Some(oldest) => servers.remove(&oldest),
+                None => break,
+            };
+        }
+
+        servers.insert(
+            address,
+            Entry {
+                nameserver: nameserver.clone(),
+                last_used: Instant::now(),
+                pinned: false,
+            },
+        );
         Ok(nameserver)
     }
 }
@@ -172,5 +237,74 @@ mod tests {
             second.stats().unwrap().priority(),
             super::super::PriorityTier::Failing
         );
+    }
+
+    fn discovered(capacity: usize) -> NameserverRegistry {
+        NameserverRegistry::with_profile(
+            ChannelManager::default(),
+            NameserverProfile::new(vec![TransportConfig::udp()], TransportPolicy::PlainFirst),
+        )
+        .with_capacity(capacity)
+    }
+
+    fn ip(n: u8) -> IpAddr {
+        IpAddr::from([192, 0, 2, n])
+    }
+
+    #[tokio::test]
+    async fn discovered_nameservers_are_bounded() {
+        let registry = discovered(3);
+        for n in 1..=10 {
+            registry.get(ip(n)).unwrap();
+            assert!(registry.len() <= 3);
+        }
+        assert_eq!(registry.len(), 3);
+        // The newest survive.
+        assert!(registry.contains(ip(10)));
+        assert!(!registry.contains(ip(1)));
+    }
+
+    #[tokio::test]
+    async fn the_least_recently_used_is_evicted() {
+        let registry = discovered(3);
+        for n in 1..=3 {
+            registry.get(ip(n)).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // Using the oldest makes it the newest.
+        registry.get(ip(1)).unwrap();
+        registry.get(ip(4)).unwrap();
+        assert!(registry.contains(ip(1)));
+        assert!(!registry.contains(ip(2)));
+        assert!(registry.contains(ip(3)));
+        assert!(registry.contains(ip(4)));
+    }
+
+    #[tokio::test]
+    async fn eviction_forgets_but_holders_keep_working() {
+        let registry = discovered(1);
+        let held = registry.get(ip(1)).unwrap();
+        registry.get(ip(2)).unwrap();
+        assert!(!registry.contains(ip(1)));
+        // A caller still holding the evicted nameserver can use it; a later
+        // get builds a fresh one with no shared history.
+        held.slots[0].monitor().fail();
+        let fresh = registry.get(ip(1)).unwrap();
+        assert_ne!(
+            fresh.stats().unwrap().priority(),
+            super::super::PriorityTier::Failing
+        );
+    }
+
+    #[tokio::test]
+    async fn inserted_nameservers_are_pinned() {
+        let registry = discovered(2);
+        registry.insert(Nameserver::empty(ip(200)));
+        for n in 1..=10 {
+            registry.get(ip(n)).unwrap();
+        }
+        assert!(registry.contains(ip(200)));
+        // Two discovered plus the pinned one.
+        assert_eq!(registry.len(), 3);
     }
 }
