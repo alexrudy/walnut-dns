@@ -8,9 +8,11 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
+description.workspace = true
+documentation.workspace = true
+readme.workspace = true
 
 [dependencies]
-arc-swap.workspace = true
 async-trait.workspace = true
 bb8 = { workspace = true, optional = true }
 bytes.workspace = true
@@ -18,6 +20,7 @@ camino.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
 data-encoding.workspace = true
 future-eyeballs.workspace = true
+humantime-serde.workspace = true
 futures.workspace = true
 http = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
@@ -29,16 +32,15 @@ parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 pin-project.workspace = true
 rand.workspace = true
 rusqlite = { workspace = true, features = ["blob", "uuid", "trace"] }
-rustls-pki-types.workspace = true
+rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tokio-util = { workspace = true, features = ["codec", "net"] }
-toml_edit = { workspace = true, features = ["serde"] }
+toml_edit = { workspace = true, features = ["serde"], optional = true }
 tower = { workspace = true, features = ["util"]}
-tower-http = { workspace = true, features = ["trace"] }
 tracing.workspace = true
 webpki-roots = { workspace = true, optional = true }
-zeroize.workspace = true
+zeroize = { workspace = true, optional = true }
 
 walnut-proto.path = "../proto"
 
@@ -57,6 +59,7 @@ features = ["rt", "rt-multi-thread", "net"]
 
 [dependencies.rustls]
 workspace = true
+optional = true
 default-features = false
 features = ["logging", "std", "tls12"]
 
@@ -87,6 +90,8 @@ serde_json = "1.0"
 tempfile = "3.27"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = "0.5"
+tower-http = { workspace = true, features = ["trace"] }
+toml_edit = { workspace = true, features = ["serde"] }
 static-assertions = { version = "1", package = "static_assertions" }
 
 [dev-dependencies.tracing-subscriber]
@@ -95,7 +100,7 @@ features = ["env-filter", "json", "fmt", "ansi", "std"]
 
 [features]
 default = []
-tls = ["dep:webpki-roots"]
+tls = ["dep:rustls", "dep:webpki-roots"]
 tls-ring = ["tls", "chateau/tls-ring"]
 tls-aws-lc = ["tls", "chateau/tls-aws-lc"]
 http = ["dep:http", "dep:http-body", "dep:http-body-util"]
@@ -104,8 +109,8 @@ h2-ring = ["h2"]
 h2-aws-lc = ["h2"]
 pool = ["dep:bb8"]
 bundled = ["rusqlite/bundled"]
-cli = ["dep:clap", "dep:tracing-subscriber", "tokio/signal", "tokio/fs", "tokio/macros"]
-__dnssec = ["walnut-proto/__dnssec"]
+cli = ["dep:clap", "dep:toml_edit", "dep:tracing-subscriber", "tokio/signal", "tokio/fs", "tokio/macros"]
+__dnssec = ["walnut-proto/__dnssec", "dep:rustls-pki-types", "dep:zeroize"]
 dnssec-aws-lc-rs = ["walnut-proto/dnssec-aws-lc-rs", "__dnssec"]
 dnssec-ring = ["walnut-proto/dnssec-ring", "__dnssec"]
 

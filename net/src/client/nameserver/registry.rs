@@ -15,7 +15,7 @@ use std::{
 
 use parking_lot::Mutex;
 
-use super::{Nameserver, NameserverConfig, TransportConfig, TransportPolicy};
+use super::{HealthConfig, Nameserver, NameserverConfig, TransportConfig, TransportPolicy};
 use crate::client::DnsClientError;
 use crate::client::channel::ChannelManager;
 
@@ -25,11 +25,21 @@ use crate::client::channel::ChannelManager;
 pub struct NameserverProfile {
     pub transports: Vec<TransportConfig>,
     pub policy: TransportPolicy,
+    pub health: HealthConfig,
 }
 
 impl NameserverProfile {
     pub fn new(transports: Vec<TransportConfig>, policy: TransportPolicy) -> Self {
-        Self { transports, policy }
+        Self {
+            transports,
+            policy,
+            health: HealthConfig::default(),
+        }
+    }
+
+    pub fn with_health(mut self, health: HealthConfig) -> Self {
+        self.health = health;
+        self
     }
 
     /// UDP with TCP fallback on the standard port: what a recursor needs.
@@ -108,7 +118,8 @@ impl NameserverRegistry {
             )));
         };
 
-        let config = NameserverConfig::new(address, profile.transports.clone(), profile.policy);
+        let config = NameserverConfig::new(address, profile.transports.clone(), profile.policy)
+            .with_health(profile.health);
         let nameserver = Nameserver::new(&config, &self.inner.channels)?;
         servers.insert(address, nameserver.clone());
         Ok(nameserver)
@@ -156,10 +167,10 @@ mod tests {
         // The second lookup shares state with the first.
         let second = registry.get(address).unwrap();
         assert_eq!(registry.len(), 1);
-        first.stats().unwrap().fail();
+        first.slots[0].monitor().fail();
         assert_eq!(
             second.stats().unwrap().priority(),
-            super::super::monitor::PriorityTier::Failing
+            super::super::PriorityTier::Failing
         );
     }
 }

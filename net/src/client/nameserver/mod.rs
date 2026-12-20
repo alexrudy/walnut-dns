@@ -22,11 +22,12 @@ use tower::ServiceExt as _;
 use tracing::Instrument as _;
 use walnut_proto::op::Message;
 
-pub use self::config::{NameserverConfig, TransportConfig, TransportPolicy};
+pub use self::config::{HealthConfig, NameserverConfig, TransportConfig, TransportPolicy};
 pub use self::dispatch::{
     DispatchConfig, DispatchStrategy, Dispatcher, FixedServers, ServerRequest,
 };
-use self::monitor::{ConnectionStats, MonitoredConnection};
+use self::monitor::MonitoredConnection;
+pub use self::monitor::{PriorityTier, StatsSnapshot};
 pub use self::registry::{NameserverProfile, NameserverRegistry};
 
 use super::DnsClientError;
@@ -39,6 +40,7 @@ pub struct Nameserver {
     slots: Vec<Slot>,
     address: IpAddr,
     policy: TransportPolicy,
+    health: HealthConfig,
 }
 
 impl Nameserver {
@@ -51,7 +53,13 @@ impl Nameserver {
             slots: Vec::new(),
             address,
             policy,
+            health: HealthConfig::default(),
         }
+    }
+
+    pub fn with_health(mut self, health: HealthConfig) -> Self {
+        self.health = health;
+        self
     }
 
     /// Build a nameserver, creating a channel for each configured transport.
@@ -59,7 +67,8 @@ impl Nameserver {
         configuration: &NameserverConfig,
         channels: &ChannelManager,
     ) -> Result<Self, DnsClientError> {
-        let mut nameserver = Self::with_policy(configuration.address, configuration.policy);
+        let mut nameserver = Self::with_policy(configuration.address, configuration.policy)
+            .with_health(configuration.health);
         for endpoint in configuration.endpoints() {
             nameserver.push_channel(channels.connect(&endpoint)?);
         }
@@ -74,13 +83,20 @@ impl Nameserver {
         self.policy
     }
 
-    pub fn stats(&self) -> Option<&ConnectionStats> {
-        self.slots.iter().map(|slot| slot.monitor()).min()
+    /// The stats of this nameserver's best channel, right now.
+    pub fn stats(&self) -> Option<StatsSnapshot> {
+        self.slots
+            .iter()
+            .map(|slot| slot.monitor().snapshot())
+            .min()
     }
 
     pub fn push_channel(&mut self, channel: Channel) {
-        self.slots
-            .push(MonitoredConnection::new(&channel.protocol(), channel));
+        self.slots.push(MonitoredConnection::new(
+            &channel.protocol(),
+            channel,
+            &self.health,
+        ));
     }
 
     /// The channels this nameserver will try, in order, under its policy.
@@ -92,18 +108,16 @@ impl Nameserver {
             .collect();
 
         // Failing transports go last, then the policy's preference, then the
-        // measured health (connected, then fastest). The sort is stable, so
-        // configuration order breaks any remaining ties.
-        candidates.sort_by(|a, b| {
-            let key = |slot: &Slot| {
-                (
-                    slot.monitor().priority() == monitor::PriorityTier::Failing,
-                    self.policy.class(&slot.inner().endpoint().transport),
-                )
-            };
-            key(a)
-                .cmp(&key(b))
-                .then_with(|| a.monitor().cmp(b.monitor()))
+        // measured health (connected, then least busy, then fastest). Stats
+        // are read once per channel, so the order is consistent. The sort is
+        // stable, so configuration order breaks any remaining ties.
+        candidates.sort_by_cached_key(|slot| {
+            let stats = slot.monitor().snapshot();
+            (
+                stats.priority() == PriorityTier::Failing,
+                self.policy.class(&slot.inner().endpoint().transport),
+                stats,
+            )
         });
         candidates
     }

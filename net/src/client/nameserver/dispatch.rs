@@ -119,6 +119,8 @@ pub enum DispatchStrategy {
 #[serde(default)]
 pub struct DispatchConfig {
     pub num_concurrent_requests: usize,
+    /// Delay before starting the next server. Written like `"150ms"` in config.
+    #[serde(deserialize_with = "humantime_serde::deserialize")]
     pub attempt_delay: Duration,
     pub strategy: DispatchStrategy,
 }
@@ -168,11 +170,11 @@ impl InnerDispatcher {
 
         match self.config.strategy {
             DispatchStrategy::ConnectionStats => {
-                nameservers.sort_by(|a, b| match (a.stats(), b.stats()) {
-                    (None, None) => std::cmp::Ordering::Equal,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (Some(a), Some(b)) => a.cmp(b),
+                // Servers with no stats at all go last. Stats are read once per
+                // server, so the order is consistent while sorting.
+                nameservers.sort_by_cached_key(|nameserver| {
+                    let stats = nameserver.stats();
+                    (stats.is_none(), stats)
                 });
             }
             DispatchStrategy::RoundRobin => {
@@ -210,6 +212,15 @@ impl InnerDispatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attempt_delay_is_human_readable() {
+        let config: DispatchConfig =
+            toml_edit::de::from_str("attempt_delay = \"250ms\"\nnum_concurrent_requests = 2")
+                .unwrap();
+        assert_eq!(config.attempt_delay, Duration::from_millis(250));
+        assert_eq!(config.num_concurrent_requests, 2);
+    }
+
     use super::*;
     use crate::client::channel::ChannelManager;
     use crate::client::endpoint::Endpoint;
