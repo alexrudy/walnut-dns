@@ -572,9 +572,22 @@ where
                 tracing::trace!(record=%rrset.record_type(), "Found {} records", rrset.len());
             }
 
+            // A CNAME answers any other query type: follow the chain within this zone, and
+            // put every link (and the final records, if we hold them) in the answer section.
+            let chain = match &answer {
+                Some(rrset)
+                    if rrset.record_type() == RecordType::CNAME
+                        && query_type != RecordType::CNAME =>
+                {
+                    self.cname_chain(rrset, query_type, lookup_options.clone())
+                }
+                _ => Vec::new(),
+            };
+
             // evaluate any cnames for additional inclusion
             let additional_records_chain_root: Option<(_, _)> = answer
                 .as_ref()
+                .filter(|_| chain.is_empty())
                 .and_then(|rrset| maybe_next_name(rrset, query_type))
                 .and_then(|(search_name, search_type)| {
                     self.additional_search(
@@ -625,10 +638,8 @@ where
             let answer = answer.map_or(
                 LookupControlFlow::Continue(Err(LookupError::from(ResponseCode::NXDomain))),
                 |rr_set| {
-                    LookupControlFlow::Continue(Ok(LookupRecords::records(
-                        vec![Arc::new(rr_set)],
-                        lookup_options,
-                    )))
+                    let rrsets = std::iter::once(rr_set).chain(chain).map(Arc::new).collect();
+                    LookupControlFlow::Continue(Ok(LookupRecords::records(rrsets, lookup_options)))
                 },
             );
 
@@ -943,6 +954,37 @@ where
         Some(new_answer)
     }
 
+    /// Follow a CNAME held in this zone to the records it points at.
+    ///
+    /// Returns the rest of the chain after `first`: further CNAMEs, then the final records of
+    /// `query_type` if the chain ends inside this zone. The chain stops at a name this zone does
+    /// not hold, at a loop, or after [`MAX_CNAME_CHAIN`] links.
+    fn cname_chain(
+        &self,
+        first: &RecordSet,
+        query_type: RecordType,
+        lookup_options: LookupOptions,
+    ) -> Vec<RecordSet> {
+        let mut seen = HashSet::new();
+        seen.insert(first.name().clone());
+        let mut chain: Vec<RecordSet> = Vec::new();
+        let mut next = maybe_next_name(first, query_type).map(|(name, _)| name);
+
+        while let Some(name) = next.take() {
+            if chain.len() >= MAX_CNAME_CHAIN || !seen.insert(name.clone()) {
+                break;
+            }
+            let Some(rrset) = self.lookup_records(&name, query_type, lookup_options.clone()) else {
+                break;
+            };
+            if rrset.record_type() == RecordType::CNAME {
+                next = maybe_next_name(&rrset, query_type).map(|(name, _)| name);
+            }
+            chain.push(rrset);
+        }
+        chain
+    }
+
     #[tracing::instrument("additional_search", skip_all, fields(name=%original_name, query=%original_query_type), level = "trace")]
     fn additional_search(
         &self,
@@ -1004,6 +1046,9 @@ where
         }
     }
 }
+
+/// The most CNAMEs followed for one answer, so that a long chain cannot be used to amplify.
+const MAX_CNAME_CHAIN: usize = 8;
 
 /// Gets the next search name, and returns the RecordType that it originated from
 fn maybe_next_name(record_set: &RecordSet, query_type: RecordType) -> Option<(Name, RecordType)> {
