@@ -1,4 +1,3 @@
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -6,7 +5,7 @@ use clap::arg;
 use jiff::Timestamp;
 use tracing::trace;
 use walnut_dns::client::ClientConfiguration;
-use walnut_dns::client::nameserver::{HealthConfig, NameserverConfig, TransportConfig};
+use walnut_dns::client::nameserver::{HealthConfig, NameserverConfig};
 use walnut_dns::database::cache::SQLiteCache;
 use walnut_dns::messages::DnsRequestOptions;
 use walnut_proto::op::{Message, Query};
@@ -25,8 +24,8 @@ pub fn command() -> clap::Command {
                 .value_parser(clap::value_parser!(PathBuf)),
         )
         .arg(
-            arg!(-s --server <ADDR> "Ask this one server (IP, or IP:port) instead of using a configuration file")
-                .value_parser(parse_server)
+            arg!(-s --server <SERVER> "Ask this one server instead of using a configuration file: 1.1.1.1, 1.1.1.1:5353, udp://, tcp://, tls://NAME@ADDR or https://NAME@ADDR[/PATH]")
+                .value_parser(|value: &str| value.parse::<NameserverConfig>())
                 .conflicts_with("cfg"),
         )
         .arg(
@@ -42,17 +41,6 @@ pub fn command() -> clap::Command {
         )
 }
 
-/// A server address: `192.0.2.1`, `192.0.2.1:8053` or `[2001:db8::1]:8053`. The port defaults to 53.
-fn parse_server(value: &str) -> Result<SocketAddr, String> {
-    if let Ok(address) = value.parse::<SocketAddr>() {
-        return Ok(address);
-    }
-    value
-        .parse::<IpAddr>()
-        .map(|ip| SocketAddr::new(ip, 53))
-        .map_err(|_| format!("`{value}` is not an IP address, or an IP address and port"))
-}
-
 /// Run the `query` command.
 pub fn run(args: &clap::ArgMatches) -> Result<(), ()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -63,8 +51,8 @@ pub fn run(args: &clap::ArgMatches) -> Result<(), ()> {
 }
 
 async fn query(args: &clap::ArgMatches) -> Result<(), ()> {
-    let configuration = match args.get_one::<SocketAddr>("server") {
-        Some(server) => Source::Server(*server),
+    let configuration = match args.get_one::<NameserverConfig>("server") {
+        Some(server) => Source::Server(server.clone()),
         None => Source::File(
             args.get_one::<PathBuf>("cfg")
                 .cloned()
@@ -111,7 +99,7 @@ async fn query(args: &clap::ArgMatches) -> Result<(), ()> {
 /// Where the nameservers to ask come from.
 enum Source {
     File(PathBuf),
-    Server(SocketAddr),
+    Server(NameserverConfig),
 }
 
 impl Source {
@@ -131,17 +119,11 @@ impl Source {
                     None => config,
                 })
             }
-            Source::Server(address) => {
+            Source::Server(nameserver) => {
                 let timeout = Duration::from_secs(timeout.unwrap_or(15));
-                let nameserver = NameserverConfig::new(
-                    address.ip(),
-                    vec![
-                        TransportConfig::udp().with_port(address.port()),
-                        TransportConfig::tcp().with_port(address.port()),
-                    ],
-                    Default::default(),
-                )
-                .with_health(HealthConfig::default().with_request_timeout(timeout));
+                let nameserver = nameserver
+                    .clone()
+                    .with_health(HealthConfig::default().with_request_timeout(timeout));
                 Ok(ClientConfiguration::from(nameserver).with_timeout(timeout))
             }
         }

@@ -402,7 +402,13 @@ impl ChannelManager {
 
         use super::DnsOverHttpLayer;
 
-        let uri = format!("https://dns/{}", path.trim_start_matches('/'))
+        // The authority is the Host the server routes on, so it is the name we verify it by.
+        // (An opportunistic connection has no name: a placeholder is all there is.)
+        let authority = match auth {
+            TlsAuth::Verify(name) => &**name,
+            TlsAuth::Opportunistic => "dns",
+        };
+        let uri = format!("https://{authority}/{}", path.trim_start_matches('/'))
             .parse()
             .map_err(|error: http::uri::InvalidUri| DnsClientError::Protocol(error.into()))?;
 
