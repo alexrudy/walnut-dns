@@ -10,7 +10,7 @@ use walnut_dns::{
     database::{ConnectionManager, cache::SQLiteCache, delegation::SQLiteDelegationCache},
     error::HickoryError,
     messages::server::Decoded,
-    recursor::stack::RecursiveResolverConfiguration,
+    recursor::{maintenance::spawn_cleanup, stack::RecursiveResolverConfiguration},
     server::{
         CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
         recursion::{RecursionConfig, RecursionGateLayer, RecursiveFallbackLayer},
@@ -110,6 +110,8 @@ async fn server(
     let store = SqliteStore::new(connection.into()).await?;
     let catalog = Catalog::new(store).with_any_policy(any_policy);
 
+    // Held until the server stops, so the cache cleanup runs as long as it does.
+    let mut _cleanup = None;
     let catalog_svc: SharedService<Decoded<Message>, Message, HickoryError> = match recursion {
         None => SharedService::new(
             tower::ServiceBuilder::new()
@@ -130,6 +132,11 @@ async fn server(
             let delegations =
                 Arc::new(SQLiteDelegationCache::new(manager, Default::default()).await?);
             delegations.seed_roots(jiff::Timestamp::now()).await?;
+            _cleanup = Some(spawn_cleanup(
+                std::time::Duration::from_secs(300),
+                answers.clone(),
+                delegations.clone(),
+            ));
 
             let resolver = RecursiveResolverConfiguration::default().build(
                 ChannelManager::new(Default::default()),

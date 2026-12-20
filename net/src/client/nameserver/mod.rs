@@ -28,7 +28,7 @@ pub use self::config::{
 pub use self::dispatch::{DispatchConfig, DispatchStrategy, Dispatcher, ServerRequest};
 use self::monitor::MonitoredConnection;
 pub use self::monitor::{PriorityTier, StatsSnapshot};
-pub use self::registry::{NameserverProfile, NameserverRegistry};
+pub use self::registry::{DEFAULT_CAPACITY, NameserverProfile, NameserverRegistry};
 
 use super::DnsClientError;
 use super::channel::{Channel, ChannelManager};

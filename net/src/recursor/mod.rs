@@ -14,6 +14,7 @@ pub mod coalesce;
 pub mod delegation;
 pub mod iterate;
 pub mod limit;
+pub mod maintenance;
 pub mod nsaddr;
 pub mod stack;
 

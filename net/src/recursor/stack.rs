@@ -36,7 +36,7 @@ use crate::client::channel::ChannelManager;
 use crate::client::edns::{DEFAULT_MAX_PAYLOAD, EdnsRequest};
 use crate::client::exchange::Exchange;
 use crate::client::nameserver::{
-    DispatchConfig, Dispatcher, NameserverProfile, NameserverRegistry,
+    DEFAULT_CAPACITY, DispatchConfig, Dispatcher, NameserverProfile, NameserverRegistry,
 };
 use crate::client::retry::{Retry, RetryConfig};
 use crate::client::validate::ResponseValidation;
@@ -62,6 +62,9 @@ pub struct RecursiveResolverConfiguration {
     pub max_depth: usize,
     /// Longest CNAME chain to follow.
     pub max_cname: usize,
+    /// How many authoritative servers to remember (round trip times and
+    /// health). The least recently used are forgotten beyond this.
+    pub registry_capacity: usize,
 }
 
 impl Default for RecursiveResolverConfiguration {
@@ -75,6 +78,7 @@ impl Default for RecursiveResolverConfiguration {
             max_payload_len: DEFAULT_MAX_PAYLOAD,
             max_depth: 8,
             max_cname: 8,
+            registry_capacity: DEFAULT_CAPACITY,
         }
     }
 }
@@ -95,7 +99,8 @@ impl RecursiveResolverConfiguration {
         A: DnsCache + Send + Sync + 'static,
         D: DelegationCache + 'static,
     {
-        let registry = NameserverRegistry::with_profile(channels, NameserverProfile::plain());
+        let registry = NameserverRegistry::with_profile(channels, NameserverProfile::plain())
+            .with_capacity(self.registry_capacity);
         let exchange = Retry::new(
             CaseRandomization::new(
                 Bailiwick::new(ResponseValidation::new(EdnsRequest::new(
