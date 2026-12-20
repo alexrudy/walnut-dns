@@ -10,8 +10,10 @@
 //! Request -> Recursor -> Queue -> Resolver -> CName
 
 pub mod cname;
+pub mod coalesce;
 pub mod delegation;
 pub mod iterate;
 pub mod limit;
+pub mod nsaddr;
 
 pub use self::iterate::{NsLookup, Recursor, RecursorConfig};

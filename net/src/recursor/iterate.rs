@@ -310,6 +310,7 @@ fn exchange_request(
     };
     ExchangeRequest::new(DnsRequest::new(message, options), servers.to_vec())
         .with_zone(zone.clone())
+        .with_deadline(query.context().deadline())
 }
 
 /// Decide what a reply from a server for `zone` means.
@@ -397,7 +398,7 @@ fn referral(zone: &Name, qname: &Name, response: &Message, now: Timestamp) -> Op
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::recursor::delegation::DelegationConfig;
     use crate::recursor::delegation::{MemoryDelegationCache, RootHints};
@@ -407,30 +408,30 @@ mod tests {
     use walnut_proto::rr::rdata::{A, CNAME, NS, SOA};
     use walnut_proto::rr::{Record, TimeToLive};
 
-    fn name(s: &str) -> Name {
+    pub(crate) fn name(s: &str) -> Name {
         s.parse().unwrap()
     }
 
-    fn ip(s: &str) -> IpAddr {
+    pub(crate) fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
 
-    fn ttl() -> TimeToLive {
+    pub(crate) fn ttl() -> TimeToLive {
         TimeToLive::from_secs(300)
     }
 
     /// What a fake server says to a query.
-    enum Reply {
+    pub(crate) enum Reply {
         /// No reply at all.
         Silent,
         Message(Box<dyn FnOnce(&mut Message)>),
     }
 
-    fn reply(f: impl FnOnce(&mut Message) + 'static) -> Reply {
+    pub(crate) fn reply(f: impl FnOnce(&mut Message) + 'static) -> Reply {
         Reply::Message(Box::new(f))
     }
 
-    fn referral_to(zone: &str, servers: &[(&str, Option<&str>)]) -> Reply {
+    pub(crate) fn referral_to(zone: &str, servers: &[(&str, Option<&str>)]) -> Reply {
         let zone = zone.to_string();
         let servers: Vec<_> = servers
             .iter()
@@ -451,7 +452,7 @@ mod tests {
         })
     }
 
-    fn answer_a(owner: &str, addr: &str) -> Reply {
+    pub(crate) fn answer_a(owner: &str, addr: &str) -> Reply {
         let (owner, addr) = (owner.to_string(), addr.to_string());
         reply(move |m| {
             m.metadata.authoritative = true;
@@ -460,7 +461,7 @@ mod tests {
         })
     }
 
-    fn nxdomain(zone: &str) -> Reply {
+    pub(crate) fn nxdomain(zone: &str) -> Reply {
         let zone = zone.to_string();
         reply(move |m| {
             m.metadata.authoritative = true;
@@ -486,14 +487,14 @@ mod tests {
         })
     }
 
-    fn refused() -> Reply {
+    pub(crate) fn refused() -> Reply {
         reply(|m| m.metadata.response_code = ResponseCode::Refused)
     }
 
-    type Asked = Arc<Mutex<Vec<IpAddr>>>;
+    pub(crate) type Asked = Arc<Mutex<Vec<IpAddr>>>;
 
     /// An exchange stack backed by a function from (server, query) to a reply.
-    fn network(
+    pub(crate) fn network(
         handler: impl Fn(IpAddr, &Query) -> Reply + Clone + Send + 'static,
     ) -> (
         impl tower::Service<
@@ -543,7 +544,7 @@ mod tests {
         )
     }
 
-    fn no_ns_addr() -> impl tower::Service<
+    pub(crate) fn no_ns_addr() -> impl tower::Service<
         NsLookup,
         Response = Vec<IpAddr>,
         Error = LookupError,
@@ -554,23 +555,23 @@ mod tests {
         })
     }
 
-    fn roots(addr: &str) -> Delegation {
+    pub(crate) fn roots(addr: &str) -> Delegation {
         RootHints::new(vec![(name("a.root-servers.net."), vec![ip(addr)])])
             .delegation(&DelegationConfig::default(), Timestamp::now())
     }
 
-    fn cache() -> Arc<MemoryDelegationCache> {
+    pub(crate) fn cache() -> Arc<MemoryDelegationCache> {
         Arc::new(MemoryDelegationCache::default())
     }
 
-    fn config() -> RecursorConfig {
+    pub(crate) fn config() -> RecursorConfig {
         RecursorConfig {
             servers_per_zone: 1,
             ..Default::default()
         }
     }
 
-    fn lookup(name_: &str) -> DnsQuery {
+    pub(crate) fn lookup(name_: &str) -> DnsQuery {
         DnsQuery::from(Query::query(name(name_), RecordType::A))
     }
 
@@ -814,5 +815,24 @@ mod tests {
         let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), config());
         let _ = tower::Service::call(&mut recursor, lookup("example.com.")).await;
         assert_eq!(*seen.lock(), [(Some(Name::root()), false, true)]);
+    }
+
+    #[tokio::test]
+    async fn the_resolution_deadline_reaches_the_exchange() {
+        let seen: Arc<Mutex<Vec<Option<std::time::Instant>>>> = Default::default();
+        let log = seen.clone();
+        let net = service_fn(move |request: ExchangeRequest| {
+            let log = log.clone();
+            async move {
+                log.lock().push(request.deadline);
+                Err::<DnsResponse, _>(DnsClientError::Timeout)
+            }
+        });
+        let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), config());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let context = crate::messages::ResolveContext::with_deadline(deadline);
+        let _ =
+            tower::Service::call(&mut recursor, lookup("example.com.").with_context(context)).await;
+        assert_eq!(*seen.lock(), [Some(deadline)]);
     }
 }

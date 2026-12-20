@@ -420,7 +420,9 @@ impl QueryLookup {
     ///
     /// The remaining time-to-live for this cache entry.
     pub fn ttl(&self, now: Timestamp) -> TimeToLive {
-        self.valid_until.since(now).into()
+        // An entry which has already expired has no time left; this must not
+        // panic, since lookups built from network data can arrive expired.
+        self.valid_until.remaining(now).into()
     }
 
     /// Checks if this represents a successful DNS response.
@@ -741,6 +743,11 @@ impl CacheTimestamp {
         Duration::try_from(self.0.duration_since(other)).expect("Time Delta out of range")
     }
 
+    /// Time remaining until this timestamp, from `now`. Zero if it has passed.
+    pub fn remaining(&self, now: Timestamp) -> Duration {
+        Duration::try_from(self.0.duration_since(now)).unwrap_or(Duration::ZERO)
+    }
+
     /// Creates a timestamp representing the current time.
     pub fn now() -> Self {
         CacheTimestamp(Timestamp::now())
@@ -829,6 +836,21 @@ mod tests {
         let ttl = TimeToLive::from_secs(3600);
         let future = now + ttl;
         assert!(future.0 > now.0);
+    }
+
+    #[test]
+    fn remaining_time_saturates_at_zero() {
+        let now = Timestamp::now();
+        let past = CacheTimestamp::from(now - jiff::SignedDuration::from_secs(5));
+        assert_eq!(past.remaining(now), std::time::Duration::ZERO);
+        let future = CacheTimestamp::from(now + jiff::SignedDuration::from_secs(5));
+        assert_eq!(future.remaining(now), std::time::Duration::from_secs(5));
+
+        let expired = QueryLookup {
+            valid_until: past,
+            ..QueryLookup::no_records(Query::new(), ResponseCode::NoError)
+        };
+        assert_eq!(u32::from(expired.ttl(now)), 0);
     }
 
     #[test]

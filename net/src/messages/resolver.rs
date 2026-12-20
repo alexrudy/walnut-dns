@@ -54,6 +54,11 @@ impl ResolveContext {
         self.shared.queries.load(Ordering::Relaxed)
     }
 
+    /// The instant at which this resolution gives up, if it has a deadline.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.shared.deadline
+    }
+
     /// Has the resolution deadline passed?
     pub fn expired(&self) -> bool {
         self.shared.deadline.is_some_and(|d| Instant::now() >= d)

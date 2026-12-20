@@ -38,6 +38,10 @@ pub struct ExchangeRequest {
 
     /// Which transports may carry the request.
     pub transports: TransportFilter,
+
+    /// When the whole resolution this request belongs to gives up. Layers
+    /// which wait (like [`Retry`](super::retry::Retry)) never wait past it.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl ExchangeRequest {
@@ -47,7 +51,13 @@ impl ExchangeRequest {
             zone: None,
             servers,
             transports: TransportFilter::Any,
+            deadline: None,
         }
+    }
+
+    pub fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     pub fn with_zone(mut self, zone: Name) -> Self {
