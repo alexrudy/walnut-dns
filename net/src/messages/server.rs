@@ -22,11 +22,29 @@ pub struct Decoded<M> {
 
     /// The raw bytes of the incoming message
     raw: Bytes,
+
+    /// Where the message came from, when the transport knows.
+    peer: Option<SocketAddr>,
 }
 
 impl<M> Decoded<M> {
     pub fn new(message: M, raw: Bytes) -> Self {
-        Self { message, raw }
+        Self {
+            message,
+            raw,
+            peer: None,
+        }
+    }
+
+    /// Record the address the message was received from.
+    pub fn with_peer(mut self, peer: SocketAddr) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// The address the message was received from, if the transport knew it.
+    pub fn peer(&self) -> Option<SocketAddr> {
+        self.peer
     }
 
     pub fn into_inner(self) -> M {
@@ -88,10 +106,7 @@ where
         let start = reader.index();
         let msg = M::read(reader)?;
         let raw = reader.slice_from(start)?;
-        Ok(Decoded {
-            message: msg,
-            raw: Bytes::copy_from_slice(raw),
-        })
+        Ok(Decoded::new(msg, Bytes::copy_from_slice(raw)))
     }
 }
 

@@ -121,7 +121,7 @@ impl MessageDecoded<Decoded<Message>> {
     pub fn with_address(self, addr: SocketAddr, protocol: Protocol) -> DnsRequest {
         match self {
             MessageDecoded::Message(message_request) => DnsRequest::Message(Request {
-                message: message_request,
+                message: message_request.with_peer(addr),
                 protocol,
                 src: addr,
             }),
@@ -457,5 +457,33 @@ mod size_tests {
         let decoded = encode(Protocol::Tcp, big_response(None));
         assert!(!decoded.metadata.truncation);
         assert_eq!(decoded.answers.len(), 100);
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn decoded() -> MessageDecoded<Decoded<Message>> {
+        MessageDecoded::Message(Decoded::new(Message::query(), Bytes::new()))
+    }
+
+    #[test]
+    fn with_address_records_the_peer() {
+        let addr: SocketAddr = "192.0.2.7:5300".parse().unwrap();
+        let DnsRequest::Message(request) = decoded().with_address(addr, Protocol::Udp) else {
+            panic!("expected a message");
+        };
+        assert_eq!(request.message.peer(), Some(addr));
+        assert_eq!(request.src, addr);
+    }
+
+    #[test]
+    fn without_address_has_no_peer() {
+        let DnsRequest::Message(request) = decoded().without_address(Protocol::Tcp) else {
+            panic!("expected a message");
+        };
+        assert_eq!(request.message.peer(), None);
     }
 }

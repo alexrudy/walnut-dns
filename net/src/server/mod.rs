@@ -12,6 +12,7 @@ use crate::messages::DnsQuery;
 use crate::{Catalog, Lookup};
 
 pub mod connection;
+pub mod recursion;
 // pub mod request;
 pub mod response;
 pub mod stream;
@@ -120,7 +121,7 @@ where
             metadata.message_type = MessageType::Response;
             metadata.recursion_desired = request_header.recursion_desired;
             metadata.checking_disabled = request_header.checking_disabled;
-            // This server does not offer recursion.
+            // Recursion is not offered unless a `RecursionGate` in front says so.
             metadata.recursion_available = false;
 
             if message.queries.is_empty() {

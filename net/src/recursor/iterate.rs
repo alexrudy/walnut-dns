@@ -205,7 +205,11 @@ where
 
             let mut next = None;
             for servers in addrs.chunks(self.config.servers_per_zone.max(1)) {
-                if ctx.expired() || ctx.charge() >= self.config.max_queries {
+                if ctx.expired() {
+                    debug!("resolution deadline passed");
+                    return Err(servfail());
+                }
+                if ctx.charge() >= self.config.max_queries {
                     debug!("query budget exhausted");
                     return Err(servfail());
                 }
