@@ -19,7 +19,6 @@ categories = ["network-programming", "web-programming"]
 keywords = ["dns", "server", "async"]
 
 [workspace.dependencies]
-arc-swap = "1"
 async-trait = "0.1"
 aws-lc-rs = { version = "1.12.3", default-features = false, features = ["prebuilt-nasm"] }
 bb8 = "0.8"
@@ -49,15 +48,14 @@ ring = "0.17"
 rusqlite = { version = "0.37", features = ["blob", "uuid", "trace"] }
 rustls = { version = "0.23.23", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "1.15"
-rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tinyvec = { version = "1", features = ["alloc", "serde"] }
 tokio = "1"
-tokio-rustls = { version = "0.26", default-features = false }
 tokio-util = { version = "0.7.19", features = ["codec", "net"] }
 toml_edit = { version = "0.23.10", features = ["serde"] }
+humantime-serde = "1"
 tower = { version = "0.5", features = ["util"]}
 tower-http = { version = "0.7.0", features = ["trace"] }
 tracing = "0.1"

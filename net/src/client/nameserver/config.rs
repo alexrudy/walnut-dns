@@ -2,6 +2,7 @@
 //! use at an address, and how to choose between them.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -51,6 +52,31 @@ impl TransportPolicy {
             TransportPolicy::PlainFirst => u8::from(transport.is_encrypted()),
             TransportPolicy::EncryptedOnly | TransportPolicy::StreamOnly => 0,
         }
+    }
+}
+
+/// How a nameserver reacts to a transport failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct HealthConfig {
+    /// How long a transport which failed stays at the bottom of the order,
+    /// before it is given another chance.
+    #[serde(deserialize_with = "humantime_serde::deserialize")]
+    pub failure_backoff: Duration,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            failure_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+impl HealthConfig {
+    pub fn with_failure_backoff(mut self, backoff: Duration) -> Self {
+        self.failure_backoff = backoff;
+        self
     }
 }
 
@@ -118,6 +144,8 @@ pub struct NameserverConfig {
     pub transports: Vec<TransportConfig>,
     #[serde(default)]
     pub policy: TransportPolicy,
+    #[serde(default)]
+    pub health: HealthConfig,
 }
 
 impl NameserverConfig {
@@ -126,7 +154,13 @@ impl NameserverConfig {
             address,
             transports,
             policy,
+            health: HealthConfig::default(),
         }
+    }
+
+    pub fn with_health(mut self, health: HealthConfig) -> Self {
+        self.health = health;
+        self
     }
 
     pub fn single(address: IpAddr, transport: TransportConfig) -> Self {
@@ -135,5 +169,35 @@ impl NameserverConfig {
 
     pub fn endpoints(&self) -> impl Iterator<Item = Endpoint> + '_ {
         self.transports.iter().map(|t| t.endpoint(self.address))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_is_optional_and_configurable_in_toml() {
+        let plain: NameserverConfig = toml_edit::de::from_str(
+            r#"address = "1.1.1.1"
+transports = [{ transport = "udp" }]"#,
+        )
+        .unwrap();
+        assert_eq!(plain.health, HealthConfig::default());
+
+        let tuned: NameserverConfig = toml_edit::de::from_str(
+            r#"address = "1.1.1.1"
+transports = [{ transport = "udp" }]
+health = { failure_backoff = "5s" }"#,
+        )
+        .unwrap();
+        assert_eq!(tuned.health.failure_backoff, Duration::from_secs(5));
+
+        let compound: HealthConfig =
+            toml_edit::de::from_str(r#"failure_backoff = "1m 30s""#).unwrap();
+        assert_eq!(compound.failure_backoff, Duration::from_secs(90));
+
+        let bad = toml_edit::de::from_str::<HealthConfig>(r#"failure_backoff = "soon""#);
+        assert!(bad.is_err());
     }
 }

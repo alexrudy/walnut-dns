@@ -8,6 +8,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
+description = "DNS protocol types, wire format and zone data for walnut-dns"
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }
