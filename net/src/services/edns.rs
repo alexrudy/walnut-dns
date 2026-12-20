@@ -43,10 +43,11 @@ impl<S> EdnsMiddleware<S> {
             resp_edns.set_version(our_version);
 
             if req_edns.version() > our_version {
-                tracing::warn!(
-                    "request edns version greater than {}: {}",
-                    our_version,
-                    req_edns.version()
+                // The client chose this; answering BADVERS is the whole response.
+                tracing::debug!(
+                    ours = our_version,
+                    theirs = req_edns.version(),
+                    "request edns version is newer than ours"
                 );
                 response_header.response_code = ResponseCode::BADVERS;
                 resp_edns.set_rcode_high(ResponseCode::BADVERS.high());

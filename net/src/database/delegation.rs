@@ -16,6 +16,7 @@ use crate::lookup::CacheTimestamp;
 use crate::recursor::delegation::{
     Delegation, DelegationCache, DelegationConfig, NsEntry, RootHints, ancestors,
 };
+use crate::telemetry;
 
 /// Delegations persisted in SQLite.
 ///
@@ -54,6 +55,7 @@ impl SQLiteDelegationCache {
         delegation: &Delegation,
         now: Timestamp,
     ) -> Result<(), SQLiteCacheError> {
+        let _timer = telemetry::OpTimer::start("delegation", "insert");
         let d = delegation.normalized(&self.config, now);
         let zone = SqlName::from(d.zone.clone());
         let mut connection = self.manager.get().await?;
@@ -100,6 +102,7 @@ impl SQLiteDelegationCache {
         name: &Name,
         now: Timestamp,
     ) -> Result<Option<Delegation>, SQLiteCacheError> {
+        let _timer = telemetry::OpTimer::start("delegation", "get");
         let candidates: Vec<SqlName> = ancestors(name).into_iter().map(SqlName::from).collect();
         let now_ts = CacheTimestamp::from(now);
         let mut connection = self.manager.get().await?;
@@ -166,6 +169,7 @@ impl SQLiteDelegationCache {
 
     /// Remove expired delegations.
     pub async fn cleanup(&self, now: Timestamp) -> Result<(), SQLiteCacheError> {
+        let _timer = telemetry::OpTimer::start("delegation", "cleanup");
         let mut connection = self.manager.get().await?;
         crate::block_in_place(|| {
             let tx = connection.transaction()?;

@@ -501,7 +501,7 @@ where
         if let Some(verify) = &self.verify
             && let Err(error) = verify.verify(&req)
         {
-            debug!("DNS over HTTPS got an invalid request: {error}");
+            debug!(%error, "DNS over HTTPS got an invalid request");
             return VerifyDOHFuture::error(error);
         }
 

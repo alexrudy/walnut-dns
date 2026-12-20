@@ -8,6 +8,8 @@
 //! [`DnsCacheService`]: super::DnsCacheService
 //! [`DnsRequest`]: crate::messages::DnsRequest
 
+use crate::telemetry;
+use ::metrics::counter;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -98,11 +100,20 @@ where
         Box::pin(async move {
             match cache.get(query.query().clone(), Timestamp::now()).await {
                 Ok(Some(hit)) => {
+                    counter!(telemetry::CACHE_LOOKUPS, "cache" => "answer", "result" => "hit")
+                        .increment(1);
                     trace!("answer cache hit");
                     return Ok(hit);
                 }
-                Ok(None) => {}
-                Err(error) => warn!(%error, "answer cache lookup failed"),
+                Ok(None) => {
+                    counter!(telemetry::CACHE_LOOKUPS, "cache" => "answer", "result" => "miss")
+                        .increment(1);
+                }
+                Err(error) => {
+                    counter!(telemetry::CACHE_LOOKUPS, "cache" => "answer", "result" => "error")
+                        .increment(1);
+                    warn!(%error, "answer cache lookup failed");
+                }
             }
 
             let lookup = inner.call(query).await?;
@@ -234,5 +245,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lookup.answer_records().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn lookups_are_counted_as_hits_and_misses() {
+        use crate::telemetry::{CACHE_LOOKUPS, CACHE_OPERATION_SECONDS, capture};
+        let (_, metrics) = capture::record(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let service = AnswerCache::new(upstream(calls, positive), sqlite().await);
+            for _ in 0..3 {
+                service
+                    .clone()
+                    .oneshot(query("example.com."))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        let answer =
+            |result| metrics.counter(CACHE_LOOKUPS, &[("cache", "answer"), ("result", result)]);
+        assert_eq!((answer("miss"), answer("hit")), (1, 2));
+        // The SQLite cache timed its operations.
+        assert_eq!(
+            metrics
+                .histogram(
+                    CACHE_OPERATION_SECONDS,
+                    &[("cache", "answer"), ("op", "get")]
+                )
+                .len(),
+            3
+        );
+        assert_eq!(
+            metrics
+                .histogram(
+                    CACHE_OPERATION_SECONDS,
+                    &[("cache", "answer"), ("op", "insert")]
+                )
+                .len(),
+            1
+        );
     }
 }

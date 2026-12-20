@@ -1,3 +1,5 @@
+use crate::telemetry;
+use ::metrics::counter;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
@@ -107,11 +109,14 @@ where
             let mut message = match service.call(req).await {
                 Ok(message) => message,
                 Err(error) => match response_code_for_error(&error) {
+                    None => {
+                        counter!(telemetry::SERVER_UNANSWERED).increment(1);
+                        return Err(error);
+                    }
                     Some(code) => {
-                        trace!("responding to request with error: {error}");
+                        trace!(%error, "responding to request with error");
                         Message::error_msg(request_header.id, request_header.op_code, code)
                     }
-                    None => return Err(error),
                 },
             };
 
@@ -123,6 +128,8 @@ where
             metadata.checking_disabled = request_header.checking_disabled;
             // Recursion is not offered unless a `RecursionGate` in front says so.
             metadata.recursion_available = false;
+            counter!(telemetry::SERVER_RESPONSES, "rcode" => metadata.response_code.to_string())
+                .increment(1);
 
             if message.queries.is_empty() {
                 message.queries = queries;
@@ -193,7 +200,7 @@ where
             let query: DnsQuery = match req.try_into() {
                 Ok(query) => query,
                 Err(error) => {
-                    trace!("Invalid request format: {error}");
+                    trace!(%error, "invalid request format");
                     return Err(HickoryError::LookupError(LookupError::ResponseCode(
                         ResponseCode::FormErr,
                     )));
@@ -274,7 +281,7 @@ where
                 Box::pin(async move { svc.call(req).await.map_err(Into::into) })
             }
             (MessageType::Query, op_code) => {
-                trace!("unsupported opcode: {op_code}");
+                trace!(%op_code, "unsupported opcode");
                 Box::pin(async move {
                     Err(HickoryError::LookupError(LookupError::ResponseCode(
                         ResponseCode::NotImp,

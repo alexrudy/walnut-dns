@@ -16,6 +16,7 @@ use walnut_proto::rr::TimeToLive;
 
 use crate::cache::{BoxError, CacheConfig, DnsCache};
 use crate::lookup::QueryLookup;
+use crate::telemetry;
 
 /// Errors that can occur during cache operations.
 #[derive(Debug, Error)]
@@ -114,6 +115,7 @@ impl SQLiteCache {
         lookup: &QueryLookup,
         now: Timestamp,
     ) -> Result<(), SQLiteCacheError> {
+        let _timer = telemetry::OpTimer::start("answer", "insert");
         let ttl = if lookup.is_success() {
             lookup.ttl(now)
         } else {
@@ -162,6 +164,7 @@ impl SQLiteCache {
         query: Query,
         now: Timestamp,
     ) -> Result<Option<QueryLookup>, SQLiteCacheError> {
+        let _timer = telemetry::OpTimer::start("answer", "get");
         let mut connection = self.manager.get().await?;
         crate::block_in_place(|| {
             let tx = connection.transaction()?;
@@ -189,6 +192,7 @@ impl SQLiteCache {
     ///
     /// Returns a `CacheError` if the database operation fails.
     pub async fn cleanup(&self, now: Timestamp) -> Result<(), SQLiteCacheError> {
+        let _timer = telemetry::OpTimer::start("answer", "cleanup");
         let mut connection = self.manager.get().await?;
         crate::block_in_place(|| {
             let tx = connection.transaction()?;

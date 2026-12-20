@@ -12,6 +12,7 @@ pub mod recursor;
 pub mod resolver;
 pub mod server;
 pub mod services;
+pub mod telemetry;
 
 pub use self::authority::{Lookup, ZoneInfo};
 pub use self::catalog::Catalog;

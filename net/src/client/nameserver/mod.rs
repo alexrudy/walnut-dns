@@ -11,6 +11,8 @@ mod dispatch;
 mod monitor;
 mod registry;
 
+use crate::telemetry;
+use ::metrics::{counter, histogram};
 use std::{
     net::IpAddr,
     pin::Pin,
@@ -197,8 +199,9 @@ impl tower::Service<NameserverRequest> for Nameserver {
                 }
 
                 let span =
-                    tracing::info_span!("dns_request", dns.address=%addr, dns.protocol=%protocol);
+                    tracing::debug_span!("dns_request", dns.address=%addr, dns.protocol=%protocol);
                 let monitor = slot.monitor().clone();
+                let started = std::time::Instant::now();
                 let attempt = slot.oneshot(req.clone()).instrument(span);
                 // A timeout cancels the request, which records nothing by
                 // itself, so the failure is recorded here.
@@ -209,6 +212,23 @@ impl tower::Service<NameserverRequest> for Nameserver {
                         Err(DnsClientError::Timeout)
                     }
                 };
+
+                let outcome = match &result {
+                    Ok(response)
+                        if response.metadata.truncation
+                            && protocol == crate::messages::Protocol::Udp =>
+                    {
+                        "truncated"
+                    }
+                    Ok(_) => "ok",
+                    Err(DnsClientError::Timeout) => "timeout",
+                    Err(_) => "error",
+                };
+                let transport = telemetry::transport(protocol);
+                counter!(telemetry::NAMESERVER_ATTEMPTS, "transport" => transport, "outcome" => outcome)
+                    .increment(1);
+                histogram!(telemetry::NAMESERVER_ATTEMPT_SECONDS, "transport" => transport, "outcome" => outcome)
+                    .record(started.elapsed().as_secs_f64());
 
                 match result {
                     Ok(response)
@@ -223,7 +243,9 @@ impl tower::Service<NameserverRequest> for Nameserver {
                         return Ok(response);
                     }
                     Err(error) if error.is_transport_failure() => {
-                        tracing::warn!(dns.address=%addr, dns.protocol=%protocol, %error, "dns transport failed");
+                        // Dead and slow authoritative servers are routine for a recursor;
+                        // the metrics count them, so this is only for debugging.
+                        tracing::debug!(dns.address=%addr, dns.protocol=%protocol, %error, "dns transport failed");
                         last_error = Some(error);
                     }
                     Err(error) => return Err(error),
@@ -411,9 +433,31 @@ mod tests {
         let started = std::time::Instant::now();
         let mut request = Message::query();
         request.metadata.id = 11;
-        let response = ns.call(request).await.unwrap();
+        let (response, metrics) = crate::telemetry::capture::record(ns.call(request)).await;
+        let response = response.unwrap();
         assert_eq!(response.metadata.id, 11);
         assert!(started.elapsed() < Duration::from_secs(2));
+
+        // One timed-out UDP try, then a TCP try which worked.
+        let attempts = |transport, outcome| {
+            metrics.counter(
+                crate::telemetry::NAMESERVER_ATTEMPTS,
+                &[("transport", transport), ("outcome", outcome)],
+            )
+        };
+        assert_eq!(attempts("udp", "timeout"), 1);
+        assert_eq!(attempts("tcp", "ok"), 1);
+        let tcp_times = metrics.histogram(
+            crate::telemetry::NAMESERVER_ATTEMPT_SECONDS,
+            &[("transport", "tcp"), ("outcome", "ok")],
+        );
+        assert_eq!(tcp_times.len(), 1);
+        let udp_times = metrics.histogram(
+            crate::telemetry::NAMESERVER_ATTEMPT_SECONDS,
+            &[("transport", "udp"), ("outcome", "timeout")],
+        );
+        // The timeout is the configured 100ms, not instant.
+        assert!(udp_times[0] >= 0.09, "{udp_times:?}");
 
         // The silent UDP transport is now behind TCP.
         assert_eq!(order(&ns), [Protocol::Tcp, Protocol::Udp]);

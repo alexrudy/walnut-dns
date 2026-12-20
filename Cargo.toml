@@ -59,6 +59,9 @@ humantime-serde = "1"
 tower = { version = "0.5", features = ["util"]}
 tower-http = { version = "0.7.0", features = ["trace"] }
 tracing = "0.1"
+metrics = "0.25"
+metrics-util = { version = "0.21", default-features = false, features = ["debugging", "registry"] }
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 tracing-subscriber = { version = "^0.3", features = ["env-filter", "json", "fmt", "ansi", "std"] }
 uuid = "^1"
 webpki-roots = "1"

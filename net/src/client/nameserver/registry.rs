@@ -5,6 +5,8 @@
 //! caller which gets the same address sees (and contributes to) the same
 //! health and round trip history.
 
+use crate::telemetry;
+use ::metrics::{counter, gauge};
 use std::{
     collections::HashMap,
     future::{Ready, ready},
@@ -125,7 +127,8 @@ impl NameserverRegistry {
     /// Register a nameserver, replacing any existing one at the same address.
     /// It is pinned: never evicted.
     pub fn insert(&self, nameserver: Nameserver) {
-        self.inner.servers.lock().insert(
+        let mut servers = self.inner.servers.lock();
+        servers.insert(
             nameserver.address(),
             Entry {
                 nameserver,
@@ -133,6 +136,7 @@ impl NameserverRegistry {
                 pinned: true,
             },
         );
+        gauge!(telemetry::REGISTRY_SIZE).set(servers.len() as f64);
     }
 
     pub fn contains(&self, address: IpAddr) -> bool {
@@ -174,7 +178,10 @@ impl NameserverRegistry {
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(address, _)| *address);
             match oldest {
-                Some(oldest) => servers.remove(&oldest),
+                Some(oldest) => {
+                    servers.remove(&oldest);
+                    counter!(telemetry::REGISTRY_EVICTIONS).increment(1);
+                }
                 None => break,
             };
         }
@@ -187,6 +194,7 @@ impl NameserverRegistry {
                 pinned: false,
             },
         );
+        gauge!(telemetry::REGISTRY_SIZE).set(servers.len() as f64);
         Ok(nameserver)
     }
 }
@@ -306,5 +314,19 @@ mod tests {
         assert!(registry.contains(ip(200)));
         // Two discovered plus the pinned one.
         assert_eq!(registry.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn size_and_evictions_are_reported() {
+        use crate::telemetry::{REGISTRY_EVICTIONS, REGISTRY_SIZE, capture};
+        let (_, metrics) = capture::record(async {
+            let registry = discovered(2);
+            for n in 1..=5 {
+                registry.get(ip(n)).unwrap();
+            }
+        })
+        .await;
+        assert_eq!(metrics.counter(REGISTRY_EVICTIONS, &[]), 3);
+        assert_eq!(metrics.gauge(REGISTRY_SIZE, &[]), Some(2.0));
     }
 }

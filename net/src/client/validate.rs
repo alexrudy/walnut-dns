@@ -5,6 +5,8 @@
 //! what was asked. A response which fails these checks is not an answer to our
 //! query, and is dropped before anything downstream can trust it.
 
+use crate::telemetry;
+use ::metrics::counter;
 use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
@@ -33,22 +35,28 @@ impl Expected {
     }
 
     /// Why `response` is not an answer to the request, if it is not.
-    fn check(&self, response: &Message) -> Result<(), String> {
+    fn check(&self, response: &Message) -> Result<(), (&'static str, String)> {
         let metadata = &response.metadata;
 
         if metadata.message_type != MessageType::Response {
-            return Err("message is not a response".into());
+            return Err(("not_response", "message is not a response".into()));
         }
         if metadata.id != self.id {
-            return Err(format!(
-                "response ID {} does not match request ID {}",
-                metadata.id, self.id
+            return Err((
+                "id_mismatch",
+                format!(
+                    "response ID {} does not match request ID {}",
+                    metadata.id, self.id
+                ),
             ));
         }
         if metadata.op_code != self.op_code {
-            return Err(format!(
-                "response opcode {} does not match request opcode {}",
-                metadata.op_code, self.op_code
+            return Err((
+                "opcode_mismatch",
+                format!(
+                    "response opcode {} does not match request opcode {}",
+                    metadata.op_code, self.op_code
+                ),
             ));
         }
 
@@ -65,7 +73,7 @@ impl Expected {
             if bare_error {
                 return Ok(());
             }
-            return Err("response has no question".into());
+            return Err(("no_question", "response has no question".into()));
         }
 
         let same = response.queries.len() == self.queries.len()
@@ -79,7 +87,10 @@ impl Expected {
                         && got.query_class == want.query_class
                 });
         if !same {
-            return Err("response question does not match the request".into());
+            return Err((
+                "question_mismatch",
+                "response question does not match the request".into(),
+            ));
         }
 
         Ok(())
@@ -146,8 +157,10 @@ where
             let response = inner.ready().await?.call(request).await?;
             match expected.check(&response) {
                 Ok(()) => Ok(response),
-                Err(reason) => {
-                    tracing::warn!(%reason, "dropping invalid response");
+                Err((kind, reason)) => {
+                    counter!(telemetry::RESPONSES_INVALID, "reason" => kind).increment(1);
+                    // Off-path forgery attempts land here: counted, not shouted about.
+                    tracing::debug!(kind, %reason, "dropping invalid response");
                     Err(DnsClientError::InvalidResponse(reason))
                 }
             }
@@ -318,6 +331,42 @@ mod tests {
                 response
             })
             .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_responses_are_counted_by_kind() {
+        use crate::telemetry::{RESPONSES_INVALID, capture};
+        let (_, metrics) = capture::record(async {
+            let _ = validate(|mut response| {
+                response.metadata.id = 1;
+                response
+            })
+            .await;
+            let _ = validate(|mut response| {
+                response.metadata.id = 2;
+                response
+            })
+            .await;
+            let _ = validate(|mut response| {
+                response.queries.clear();
+                response
+            })
+            .await;
+            validate(|response| response).await.unwrap();
+        })
+        .await;
+        assert_eq!(
+            metrics.counter(RESPONSES_INVALID, &[("reason", "id_mismatch")]),
+            2
+        );
+        assert_eq!(
+            metrics.counter(RESPONSES_INVALID, &[("reason", "no_question")]),
+            1
+        );
+        assert_eq!(
+            metrics.counter(RESPONSES_INVALID, &[("reason", "question_mismatch")]),
+            0
         );
     }
 }

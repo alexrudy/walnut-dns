@@ -7,6 +7,8 @@
 //!
 //! [`DnsRequestOptions::case_randomization`]: crate::messages::DnsRequestOptions::case_randomization
 
+use crate::telemetry;
+use ::metrics::counter;
 use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
@@ -181,10 +183,15 @@ where
             }
 
             let error = mismatch(&response, &randomized);
+            // Servers which do not preserve case are common; the metric says how common.
             match on_mismatch {
-                CaseMismatch::Fail => Err(error),
+                CaseMismatch::Fail => {
+                    counter!(telemetry::CASE_MISMATCH, "action" => "fail").increment(1);
+                    Err(error)
+                }
                 CaseMismatch::RetryTcp => {
-                    tracing::warn!(%error, "response did not preserve query case, retrying over a stream");
+                    counter!(telemetry::CASE_MISMATCH, "action" => "retry_tcp").increment(1);
+                    tracing::debug!(%error, "response did not preserve query case, retrying over a stream");
                     let retry = sent.with_transports(TransportFilter::StreamOnly);
                     match inner.ready().await?.call(retry).await {
                         Ok(response) => restore(response, &randomized, &original),
@@ -340,5 +347,30 @@ mod tests {
         assert_eq!(config.on_mismatch, CaseMismatch::RetryTcp);
         let config: CaseConfig = toml_edit::de::from_str("").unwrap();
         assert_eq!(config, CaseConfig::default());
+    }
+
+    #[tokio::test]
+    async fn mismatches_are_counted_by_action() {
+        use crate::telemetry::{CASE_MISMATCH, capture};
+        let (_, metrics) = capture::record(async {
+            let (service, _) = server(|_| true, false);
+            let mut layer = CaseRandomization::new(service, CaseConfig::default());
+            layer.call(request(true)).await.unwrap();
+
+            let (service, _) = server(|_| true, false);
+            let mut layer = CaseRandomization::new(service, CaseConfig::new(CaseMismatch::Fail));
+            layer.call(request(true)).await.unwrap_err();
+
+            // A server which preserves case is not a mismatch.
+            let (service, _) = server(|_| false, false);
+            let mut layer = CaseRandomization::new(service, CaseConfig::default());
+            layer.call(request(true)).await.unwrap();
+        })
+        .await;
+        assert_eq!(
+            metrics.counter(CASE_MISMATCH, &[("action", "retry_tcp")]),
+            1
+        );
+        assert_eq!(metrics.counter(CASE_MISMATCH, &[("action", "fail")]), 1);
     }
 }

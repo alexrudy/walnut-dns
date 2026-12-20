@@ -21,6 +21,8 @@
 //! - **Additional**: records at or below `Z` which are named by a record kept
 //!   above (an NS, MX or SRV target, a CNAME target). That is glue.
 
+use crate::telemetry;
+use ::metrics::counter;
 use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
@@ -191,8 +193,19 @@ where
                 return Ok(response);
             }
 
-            tracing::warn!(
-                %zone,
+            counter!(telemetry::BAILIWICK_VIOLATIONS).increment(1);
+            for (section, count) in [
+                ("answer", removed.answers),
+                ("authority", removed.authorities),
+                ("additional", removed.additionals),
+            ] {
+                if count > 0 {
+                    counter!(telemetry::BAILIWICK_REMOVED, "section" => section)
+                        .increment(count as u64);
+                }
+            }
+            tracing::debug!(
+                dns.zone = %zone,
                 answers = removed.answers,
                 authorities = removed.authorities,
                 additionals = removed.additionals,
@@ -484,5 +497,60 @@ mod tests {
         let mut layer = Bailiwick::new(poisoned_server());
         let response = layer.call(request(None)).await.unwrap();
         assert_eq!(response.answers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn violations_are_counted_by_section() {
+        use crate::telemetry::{BAILIWICK_REMOVED, BAILIWICK_VIOLATIONS, capture};
+
+        let reply = |answers: Vec<Record>, additionals: Vec<Record>| {
+            service_fn(move |request: ExchangeRequest| {
+                let (mut message, _) = request.request.into_parts();
+                message.metadata.message_type = MessageType::Response;
+                message.answers = answers.clone();
+                message.additionals = additionals.clone();
+                std::future::ready(Ok::<_, DnsClientError>(
+                    DnsResponse::from_message(message).unwrap(),
+                ))
+            })
+        };
+        let ask = || {
+            let mut message = Message::query();
+            message.add_query(Query::query(
+                name("www.example.com."),
+                walnut_proto::rr::RecordType::A,
+            ));
+            ExchangeRequest::new(
+                DnsRequest::new(message, DnsRequestOptions::default()),
+                vec![],
+            )
+            .with_zone(name("example.com."))
+        };
+
+        let (_, metrics) = capture::record(async {
+            // A clean answer.
+            Bailiwick::new(reply(vec![a("www.example.com.")], vec![]))
+                .call(ask())
+                .await
+                .unwrap();
+            // An answer with a stranger's glue in it.
+            Bailiwick::new(reply(
+                vec![a("www.example.com.")],
+                vec![a("evil.net."), a("worse.net.")],
+            ))
+            .call(ask())
+            .await
+            .unwrap();
+        })
+        .await;
+        assert_eq!(metrics.counter(BAILIWICK_VIOLATIONS, &[]), 1);
+        assert_eq!(
+            metrics.counter(BAILIWICK_REMOVED, &[("section", "additional")]),
+            2
+        );
+        assert_eq!(
+            metrics.counter(BAILIWICK_REMOVED, &[("section", "answer")]),
+            0
+        );
     }
 }

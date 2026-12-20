@@ -23,9 +23,13 @@ use walnut_proto::op::Message;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), ()> {
+    // With RUST_LOG unset, a server should still say what it is doing.
     tracing_subscriber::fmt()
         .compact()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("warn,walnut_dns=info,walnut_server=info")),
+        )
         .init();
     let cmd = clap::Command::new("serve")
         .about("Run a DNS server")
@@ -60,6 +64,10 @@ async fn main() -> Result<(), ()> {
                 .value_parser(clap::value_parser!(ipnet::IpNet)),
         )
         .arg(
+            arg!(--"metrics-addr" <ADDRESS> "Serve Prometheus metrics on this address, like 127.0.0.1:9153. Off by default; bind it to a private address")
+                .value_parser(clap::value_parser!(std::net::SocketAddr)),
+        )
+        .arg(
             arg!(--cache <PATH> "SQLite file for the recursive caches. Default: in memory")
                 .requires("recursive")
                 .value_parser(clap::value_parser!(PathBuf)),
@@ -90,12 +98,40 @@ async fn main() -> Result<(), ()> {
     });
     let cache = args.get_one::<PathBuf>("cache");
 
+    if let Some(metrics_addr) = args.get_one::<std::net::SocketAddr>("metrics-addr") {
+        if let Err(error) = install_metrics(*metrics_addr) {
+            eprintln!("could not serve metrics on {metrics_addr}: {error}");
+            return Err(());
+        }
+        tracing::info!(address = %metrics_addr, "serving metrics");
+    }
+
     if let Err(error) = server(*address, *port, db, any_policy, recursion, cache).await {
         eprintln!("{error}");
         Err(())
     } else {
         Ok(())
     }
+}
+
+/// Serve Prometheus metrics, with buckets suited to what walnut-dns measures.
+fn install_metrics(address: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+    use walnut_dns::telemetry::{self, COUNT_BUCKETS, SECONDS_BUCKETS};
+
+    let mut builder = PrometheusBuilder::new()
+        .with_http_listener(address)
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".into()), SECONDS_BUCKETS)?;
+    for name in [
+        telemetry::RESOLUTION_QUERIES,
+        telemetry::RESOLUTION_REFERRALS,
+        telemetry::EXCHANGE_TRIES,
+    ] {
+        builder = builder.set_buckets_for_metric(Matcher::Full(name.into()), COUNT_BUCKETS)?;
+    }
+    builder.install()?;
+    telemetry::describe();
+    Ok(())
 }
 
 async fn server(
@@ -123,6 +159,13 @@ async fn server(
                 .service(CatalogService::new(catalog)),
         ),
         Some(recursion) => {
+            tracing::info!(
+                allow = ?recursion.allow.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+                allow_unknown_peer = recursion.allow_unknown_peer,
+                timeout = ?recursion.timeout,
+                cache = ?cache,
+                "recursion enabled"
+            );
             let cache_connection = match cache {
                 Some(path) => rusqlite::Connection::open(path)?,
                 None => rusqlite::Connection::open_in_memory()?,
