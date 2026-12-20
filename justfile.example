@@ -107,7 +107,7 @@ demo:
 
     echo "== 1. Authoritative: a name in the loaded zone (aa flag set)"
     ask example.com. MX
-    echo; echo "== 2. A CNAME inside the zone (returned as-is; the server does not chase in-zone chains)"
+    echo; echo "== 2. A CNAME inside the zone, followed to its address"
     ask mail.example.com. A
     echo; echo "== 3. Not in the zone: resolved recursively from the root (ra flag set, no aa)"
     ask example.org. A
