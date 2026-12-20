@@ -43,6 +43,15 @@ fn manage() -> Result<(), ()> {
                 .arg(
                     arg!(<ORIGIN> "DNS origin for zone file")
                         .value_parser(clap::value_parser!(Name)),
+                )
+                .arg(
+                    arg!(--type <TYPE> "Whether the server is authoritative for the zone. Only primary and secondary zones are answered authoritatively (with the AA flag)")
+                        .value_parser(clap::builder::PossibleValuesParser::new([
+                            "primary",
+                            "secondary",
+                            "external",
+                        ]))
+                        .default_value("external"),
                 ),
         )
         .subcommand(
@@ -132,7 +141,16 @@ fn manage() -> Result<(), ()> {
             let name = matches
                 .get_one::<Name>("ORIGIN")
                 .expect("ORIGIN is required");
-            match load_zone_to_db(db, zone_file, name) {
+            let zone_type = match matches
+                .get_one::<String>("type")
+                .expect("type has a default")
+                .as_str()
+            {
+                "primary" => ZoneType::Primary,
+                "secondary" => ZoneType::Secondary,
+                _ => ZoneType::External,
+            };
+            match load_zone_to_db(db, zone_file, name, zone_type) {
                 Ok(_) => {}
                 Err(error) => {
                     eprintln!("Error loading zone from {}:", zone_file.display());
@@ -211,6 +229,7 @@ fn load_zone_to_db(
     db: &Path,
     zone_file: &Path,
     origin: &Name,
+    zone_type: ZoneType,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -220,7 +239,7 @@ fn load_zone_to_db(
         let connection = rusqlite::Connection::open(db)?;
         let catalog = SqliteStore::new(connection.into()).await?;
 
-        let mut zone = Zone::read_from_file(origin.clone(), zone_file, ZoneType::External)?;
+        let mut zone = Zone::read_from_file(origin.clone(), zone_file, zone_type)?;
         zone.meta.status = ZoneStatus::Active;
         catalog.insert(&zone).await?;
         println!("Zone '{}' loaded successfully", zone.name());
