@@ -1,13 +1,9 @@
-#![cfg(feature = "cli")]
-
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
-    process::ExitCode,
 };
 
 use clap::{ArgGroup, arg};
-use tracing_subscriber::EnvFilter;
 use walnut_dns::{
     SqliteStore, ZoneInfo,
     authority::Records,
@@ -19,25 +15,17 @@ use walnut_dns::{
 
 use walnut_proto::rr::{DNSClass, Name, RecordSet, RecordType, Zone, ZoneType, zone::ZoneStatus};
 
-fn main() -> ExitCode {
-    match manage() {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
-}
-
-fn manage() -> Result<(), ()> {
-    tracing_subscriber::fmt()
-        .compact()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-    let mut app = clap::Command::new("walnut-dns")
-        .about("Manage the walnut-dns database")
+/// The `zone` command: manage the zones stored in a walnut database.
+pub fn command() -> clap::Command {
+    clap::Command::new("zone")
+        .about("Manage the zones in a walnut database")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
         .args([arg!(--db <PATH> "Path to the walnut DB")
             .required(true)
             .value_parser(clap::value_parser!(PathBuf))])
         .subcommand(
-            clap::Command::new("load-zone")
+            clap::Command::new("load")
                 .about("Load a zone file into the walnut database")
                 .arg(arg!(<ZONE> "Zone file to load").value_parser(clap::value_parser!(PathBuf)))
                 .arg(
@@ -124,17 +112,15 @@ fn manage() -> Result<(), ()> {
                         .multiple(true)
                         .args(["udp", "tcp", "tls", "https"]),
                 ),
-        );
+        )
+}
 
-    let no_connections_error = app.error(
-        clap::error::ErrorKind::MissingRequiredArgument,
-        "No connections configured. Configure at least one connection",
-    );
-    let args = app.get_matches();
+/// Run a `zone` subcommand.
+pub fn run(args: &clap::ArgMatches) -> Result<(), ()> {
     let db: &PathBuf = args.get_one("db").expect("db is required");
 
     match args.subcommand() {
-        Some(("load-zone", matches)) => {
+        Some(("load", matches)) => {
             let zone_file = matches
                 .get_one::<PathBuf>("ZONE")
                 .expect("ZONE is required");
@@ -195,7 +181,7 @@ fn manage() -> Result<(), ()> {
             let timeout = matches.get_one::<u64>("timeout").copied();
 
             if connections.is_empty() {
-                eprintln!("{no_connections_error}");
+                eprintln!("No connections configured. Configure at least one connection");
                 return Err(());
             }
 
@@ -219,7 +205,7 @@ fn manage() -> Result<(), ()> {
             }
         }
 
-        _ => unreachable!("clap crimes?"),
+        _ => unreachable!("a subcommand is required"),
     }
 
     Ok(())

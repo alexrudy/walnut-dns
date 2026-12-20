@@ -3,8 +3,8 @@
 #
 # Recipes which query the internet need working DNS egress (UDP and TCP port 53).
 
-walnut      := "cargo run -q --features=cli --bin walnut --"
-manage      := "cargo run -q --features=cli --bin walnut-manage --"
+walnut      := "cargo run -q --features=cli --bin walnut -- query"
+manage      := "cargo run -q --features=cli --bin walnut -- zone"
 server      := "cargo run -q --features=cli --bin walnut-server --"
 demo-dir    := "target/demo"
 demo-db     := demo-dir / "zones.db"
@@ -16,10 +16,10 @@ demo-metrics := "127.0.0.1:9153"
 
 # Run a simple query
 query:
-    RUST_LOG=trace cargo run --features=cli --bin walnut -- --cfg walnut.local.toml  ns1.linode.com. A
+    RUST_LOG=trace cargo run --features=cli --bin walnut -- query --cfg walnut.local.toml  ns1.linode.com. A
 
 query-cached:
-    RUST_LOG=trace cargo run --features=cli --bin walnut -- --cfg walnut.local.toml --db sample.db ns1.linode.com. A
+    RUST_LOG=trace cargo run --features=cli --bin walnut -- query --cfg walnut.local.toml --db sample.db ns1.linode.com. A
 
 # Query any name and type through the configured resolvers: `just ask-upstream example.com. MX`
 ask-upstream name type="A":
@@ -61,7 +61,7 @@ demo-load:
     set -euo pipefail
     mkdir -p {{demo-dir}}
     rm -f {{demo-db}}*
-    {{manage}} --db {{demo-db}} load-zone --type primary zones/example.zone example.com.
+    {{manage}} --db {{demo-db}} load --type primary zones/example.zone example.com.
     {{manage}} --db {{demo-db}} show example.com.
 
 # Serve the demo zone authoritatively (no recursion) on 127.0.0.1:8053
@@ -93,9 +93,9 @@ demo:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p {{demo-dir}}
-    cargo build -q --features=cli --bin walnut-server --bin walnut-manage
+    cargo build -q --features=cli --bin walnut-server --bin walnut
     rm -f {{demo-db}}* {{demo-cache}}*
-    target/debug/walnut-manage --db {{demo-db}} load-zone --type primary zones/example.zone example.com. >/dev/null
+    target/debug/walnut zone --db {{demo-db}} load --type primary zones/example.zone example.com. >/dev/null
 
     target/debug/walnut-server --db {{demo-db}} --port {{demo-port}} --recursive \
         --cache {{demo-cache}} --metrics-addr {{demo-metrics}} >{{demo-dir}}/server.log 2>&1 &

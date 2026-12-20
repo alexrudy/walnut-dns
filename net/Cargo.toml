@@ -119,13 +119,8 @@ dnssec-aws-lc-rs = ["walnut-proto/dnssec-aws-lc-rs", "__dnssec"]
 dnssec-ring = ["walnut-proto/dnssec-ring", "__dnssec"]
 
 [[bin]]
-name = "walnut-manage"
-path = "src/bin/manage.rs"
-required-features = ["cli"]
-
-[[bin]]
 name = "walnut"
-path = "src/bin/client.rs"
+path = "src/bin/walnut/main.rs"
 required-features = ["cli"]
 
 [[bin]]
