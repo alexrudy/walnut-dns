@@ -12,8 +12,9 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use ::metrics::{counter, histogram};
 use futures::future::BoxFuture;
 use jiff::Timestamp;
 use rand::seq::SliceRandom;
@@ -29,6 +30,7 @@ use crate::client::DnsClientError;
 use crate::client::exchange::ExchangeRequest;
 use crate::lookup::QueryLookup;
 use crate::messages::{DnsQuery, DnsRequest, DnsRequestOptions, DnsResponse, ResolveContext};
+use crate::telemetry;
 
 /// Tunables for the iteration loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,9 +93,106 @@ enum Outcome {
     Continue,
     /// A shortened query got an answer which is no use (NXDOMAIN for an empty
     /// non-terminal, say): ask for the full name instead.
-    Fallback(String),
+    Fallback(FallbackKind, String),
     /// The server was no help; try another.
-    Lame(String),
+    Lame(Lame, String),
+}
+
+impl Outcome {
+    /// The metric label for what a server's reply meant.
+    fn label(&self) -> &'static str {
+        match self {
+            Outcome::Done(lookup) if lookup_label(lookup) == "answer" => "answer",
+            Outcome::Done(_) => "negative",
+            Outcome::Referral(_) => "referral",
+            Outcome::Continue => "continue",
+            Outcome::Fallback(..) => "fallback",
+            Outcome::Lame(Lame::Rcode, _) => "lame_rcode",
+            Outcome::Lame(Lame::Unhelpful, _) => "lame_unhelpful",
+            Outcome::Lame(Lame::Malformed, _) => "lame_malformed",
+            Outcome::Lame(Lame::Transport, _) => "transport_error",
+        }
+    }
+}
+
+/// Why a server was no help.
+#[derive(Debug, Clone, Copy)]
+enum Lame {
+    /// It said SERVFAIL, REFUSED or the like.
+    Rcode,
+    /// It answered, with nothing we could use.
+    Unhelpful,
+    /// Its answer could not be understood.
+    Malformed,
+    /// We never got an answer.
+    Transport,
+}
+
+impl Lame {
+    fn label(self) -> &'static str {
+        match self {
+            Lame::Rcode => "rcode",
+            Lame::Unhelpful => "unhelpful",
+            Lame::Malformed => "malformed",
+            Lame::Transport => "transport",
+        }
+    }
+}
+
+/// Why a shortened query is not to be believed.
+#[derive(Debug, Clone, Copy)]
+enum FallbackKind {
+    Nxdomain,
+    Unexpected,
+}
+
+impl FallbackKind {
+    fn label(self) -> &'static str {
+        match self {
+            FallbackKind::Nxdomain => "fallback_nxdomain",
+            FallbackKind::Unexpected => "fallback_unexpected",
+        }
+    }
+}
+
+/// Why a resolution gave up.
+#[derive(Debug, Clone, Copy)]
+enum Failure {
+    Deadline,
+    Budget,
+    Referrals,
+    NoServers,
+    Unreachable,
+}
+
+impl Failure {
+    fn label(self) -> &'static str {
+        match self {
+            Failure::Deadline => "deadline",
+            Failure::Budget => "budget",
+            Failure::Referrals => "referrals",
+            Failure::NoServers => "no_servers",
+            Failure::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// What one resolution cost.
+#[derive(Debug, Default)]
+struct Tally {
+    queries: usize,
+    referrals: usize,
+}
+
+/// The metric label for a finished lookup.
+fn lookup_label(lookup: &QueryLookup) -> &'static str {
+    if lookup.is_nxdomain() {
+        "nxdomain"
+    } else if lookup.answer_records().next().is_some() {
+        "answer"
+    } else {
+        "nodata"
+    }
 }
 
 /// An iterative DNS resolver.
@@ -184,8 +283,53 @@ where
     N::Future: Send + 'static,
     D: DelegationCache + ?Sized + 'static,
 {
-    #[tracing::instrument(skip_all, fields(dns.label=%query.name(), dns.type=%query.query_type()))]
+    /// Resolve `query`, reporting how it went.
+    #[tracing::instrument(
+        name = "resolve",
+        skip_all,
+        fields(dns.label = %query.name(), dns.type = %query.query_type())
+    )]
     async fn resolve(mut self, query: DnsQuery) -> Result<QueryLookup, LookupError> {
+        let started = Instant::now();
+        let mut tally = Tally::default();
+        let result = self.iterate(&query, &mut tally).await;
+        let elapsed = started.elapsed();
+
+        let label = match &result {
+            Ok(lookup) => lookup_label(lookup),
+            Err(_) => "servfail",
+        };
+        counter!(telemetry::RESOLUTIONS, "result" => label).increment(1);
+        histogram!(telemetry::RESOLUTION_SECONDS).record(elapsed.as_secs_f64());
+        histogram!(telemetry::RESOLUTION_QUERIES).record(tally.queries as f64);
+        histogram!(telemetry::RESOLUTION_REFERRALS).record(tally.referrals as f64);
+        match &result {
+            Ok(_) => debug!(
+                result = label,
+                queries = tally.queries,
+                referrals = tally.referrals,
+                elapsed_ms = elapsed.as_millis() as u64,
+                "resolved"
+            ),
+            Err(failure) => {
+                counter!(telemetry::RESOLUTION_FAILURES, "reason" => failure.label()).increment(1);
+                debug!(
+                    reason = failure.label(),
+                    queries = tally.queries,
+                    referrals = tally.referrals,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "resolution failed"
+                );
+            }
+        }
+        result.map_err(|_| servfail())
+    }
+
+    async fn iterate(
+        &mut self,
+        query: &DnsQuery,
+        tally: &mut Tally,
+    ) -> Result<QueryLookup, Failure> {
         let ctx = query.context().clone();
 
         let mut delegation = match self
@@ -193,42 +337,60 @@ where
             .closest(query.name(), Timestamp::now())
             .await
         {
-            Ok(Some(delegation)) => delegation,
-            Ok(None) => (*self.roots).clone(),
+            Ok(found) => {
+                let result = if found.is_some() { "hit" } else { "miss" };
+                counter!(telemetry::CACHE_LOOKUPS, "cache" => "delegation", "result" => result)
+                    .increment(1);
+                found.unwrap_or_else(|| (*self.roots).clone())
+            }
             Err(error) => {
+                counter!(telemetry::CACHE_LOOKUPS, "cache" => "delegation", "result" => "error")
+                    .increment(1);
                 warn!(%error, "delegation cache failed, starting from the roots");
                 (*self.roots).clone()
             }
         };
+        let from = if delegation.zone.is_root() {
+            "roots"
+        } else {
+            "cache"
+        };
+        counter!(telemetry::RESOLUTION_START, "from" => from).increment(1);
+        trace!(dns.zone = %delegation.zone, from, "starting resolution");
 
         let qname = query.name().clone();
         let qlabels = usize::from(qname.num_labels());
         let mut minimising = self.config.qname_minimisation;
         let mut minimised = 0;
+        let mut cutoff_reported = false;
         // How many labels of the name the servers of this zone get to see next.
         let mut reveal = usize::from(delegation.zone.num_labels()) + 1;
-        let mut referrals = 0;
         loop {
             if ctx.expired() {
-                debug!("resolution deadline passed");
-                return Err(servfail());
+                return Err(Failure::Deadline);
             }
 
             let now = Timestamp::now();
             let mut addrs = delegation.addrs(now);
             if addrs.is_empty() {
-                addrs = self.lookup_ns_addrs(&mut delegation, &query, now).await;
+                addrs = self.lookup_ns_addrs(&mut delegation, query, now).await;
             }
             if addrs.is_empty() {
-                debug!(zone = %delegation.zone, "no reachable nameservers");
-                return Err(servfail());
+                debug!(dns.zone = %delegation.zone, "no reachable nameservers");
+                return Err(Failure::NoServers);
             }
             addrs.shuffle(&mut rand::rng());
 
             // Either the whole question, or just enough of the name to find
             // the next zone cut.
-            let shortened = minimising && minimised < self.config.max_minimised && reveal < qlabels;
+            let wants_shortening = minimising && reveal < qlabels;
+            if wants_shortening && minimised >= self.config.max_minimised && !cutoff_reported {
+                cutoff_reported = true;
+                counter!(telemetry::MINIMISATION, "event" => "cutoff").increment(1);
+            }
+            let shortened = wants_shortening && minimised < self.config.max_minimised;
             let asked = if shortened {
+                counter!(telemetry::MINIMISATION, "event" => "shortened").increment(1);
                 Query::query(qname.trim_to(reveal), RecordType::NS)
             } else {
                 query.query().clone()
@@ -238,13 +400,12 @@ where
             let mut step = None;
             for servers in addrs.chunks(self.config.servers_per_zone.max(1)) {
                 if ctx.expired() {
-                    debug!("resolution deadline passed");
-                    return Err(servfail());
+                    return Err(Failure::Deadline);
                 }
                 if ctx.charge() >= self.config.max_queries {
-                    debug!("query budget exhausted");
-                    return Err(servfail());
+                    return Err(Failure::Budget);
                 }
+                tally.queries += 1;
 
                 let request =
                     exchange_request(&asked, &delegation.zone, servers, &self.config, &ctx);
@@ -254,10 +415,11 @@ where
                             classify_shortened(&delegation.zone, asked.name(), response, now)
                         }
                         Ok(response) => classify(&delegation.zone, query.query(), response, now),
-                        Err(error) => Outcome::Lame(error.to_string()),
+                        Err(error) => Outcome::Lame(Lame::Transport, error.to_string()),
                     },
-                    Err(error) => Outcome::Lame(error.to_string()),
+                    Err(error) => Outcome::Lame(Lame::Transport, error.to_string()),
                 };
+                counter!(telemetry::UPSTREAM_REPLIES, "outcome" => outcome.label()).increment(1);
 
                 match outcome {
                     Outcome::Done(lookup) => return Ok(lookup),
@@ -265,21 +427,26 @@ where
                         next = Some(referral);
                         break;
                     }
-                    Outcome::Continue | Outcome::Fallback(_) => {
+                    Outcome::Continue | Outcome::Fallback(..) => {
                         step = Some(outcome);
                         break;
                     }
-                    Outcome::Lame(reason) => {
-                        debug!(zone = %delegation.zone, ?servers, reason, "server did not help");
+                    Outcome::Lame(kind, reason) => {
+                        debug!(
+                            dns.zone = %delegation.zone,
+                            dns.servers = ?servers,
+                            kind = kind.label(),
+                            reason,
+                            "server did not help"
+                        );
                     }
                 }
             }
 
             if let Some(referral) = next {
-                referrals += 1;
-                if referrals > self.config.max_referrals {
-                    debug!("too many referrals");
-                    return Err(servfail());
+                tally.referrals += 1;
+                if tally.referrals > self.config.max_referrals {
+                    return Err(Failure::Referrals);
                 }
                 trace!(from = %delegation.zone, to = %referral.zone, "following referral");
                 if shortened {
@@ -295,6 +462,7 @@ where
 
             match step {
                 Some(Outcome::Continue) => {
+                    counter!(telemetry::MINIMISATION, "event" => "continue").increment(1);
                     minimised += 1;
                     reveal += 1;
                 }
@@ -302,15 +470,20 @@ where
                 // answer which cannot be trusted to mean what it says: the
                 // full name is the only way to find out. It costs privacy for
                 // the rest of this resolution, not correctness.
-                Some(Outcome::Fallback(reason)) => {
-                    debug!(zone = %delegation.zone, reason, "asking for the full name");
+                Some(Outcome::Fallback(kind, reason)) => {
+                    counter!(telemetry::MINIMISATION, "event" => kind.label()).increment(1);
+                    debug!(dns.zone = %delegation.zone, reason, "asking for the full name");
                     minimising = false;
                 }
                 _ if shortened => {
-                    debug!(zone = %delegation.zone, "shortened query failed, asking for the full name");
+                    counter!(telemetry::MINIMISATION, "event" => "fallback_failed").increment(1);
+                    debug!(
+                        dns.zone = %delegation.zone,
+                        "shortened query failed, asking for the full name"
+                    );
                     minimising = false;
                 }
-                _ => return Err(servfail()),
+                _ => return Err(Failure::Unreachable),
             }
         }
     }
@@ -333,7 +506,11 @@ where
             if found.len() >= wanted {
                 break;
             }
-            if server.live_addrs(now).next().is_some() || zone.zone_of(&server.name) {
+            if server.live_addrs(now).next().is_some() {
+                continue;
+            }
+            if zone.zone_of(&server.name) {
+                counter!(telemetry::NS_ADDR, "result" => "skipped_in_zone").increment(1);
                 continue;
             }
             let lookup = NsLookup {
@@ -346,10 +523,15 @@ where
             };
             match result {
                 Ok(addrs) => {
+                    let label = if addrs.is_empty() { "empty" } else { "found" };
+                    counter!(telemetry::NS_ADDR, "result" => label).increment(1);
                     server.addrs.extend(addrs.iter().map(|a| (*a, expires)));
                     found.extend(addrs);
                 }
-                Err(error) => debug!(ns = %server.name, %error, "could not resolve nameserver"),
+                Err(error) => {
+                    counter!(telemetry::NS_ADDR, "result" => "error").increment(1);
+                    debug!(dns.ns = %server.name, %error, "could not resolve nameserver");
+                }
             }
         }
         found
@@ -385,7 +567,7 @@ fn exchange_request(
 fn classify(zone: &Name, query: &Query, response: DnsResponse, now: Timestamp) -> Outcome {
     let code = response.response_code;
     if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
-        return Outcome::Lame(format!("response code {code}"));
+        return Outcome::Lame(Lame::Rcode, format!("response code {code}"));
     }
 
     if code == ResponseCode::NoError {
@@ -401,7 +583,10 @@ fn classify(zone: &Name, query: &Query, response: DnsResponse, now: Timestamp) -
     if response.authoritative || response.negative_ttl().is_some() {
         return done(query, response);
     }
-    Outcome::Lame("neither an answer, a referral nor an authoritative negative".into())
+    Outcome::Lame(
+        Lame::Unhelpful,
+        "neither an answer, a referral nor an authoritative negative".into(),
+    )
 }
 
 /// Decide what a reply to a shortened (NS) query for `asked` means.
@@ -414,8 +599,13 @@ fn classify_shortened(zone: &Name, asked: &Name, response: DnsResponse, now: Tim
         ResponseCode::NoError => {}
         // RFC 8020 says nothing exists below an NXDOMAIN, but plenty of
         // servers send one for an empty non-terminal.
-        ResponseCode::NXDomain => return Outcome::Fallback("NXDOMAIN for a shortened name".into()),
-        code => return Outcome::Lame(format!("response code {code}")),
+        ResponseCode::NXDomain => {
+            return Outcome::Fallback(
+                FallbackKind::Nxdomain,
+                "NXDOMAIN for a shortened name".into(),
+            );
+        }
+        code => return Outcome::Lame(Lame::Rcode, format!("response code {code}")),
     }
 
     if response.answers.is_empty() {
@@ -425,7 +615,10 @@ fn classify_shortened(zone: &Name, asked: &Name, response: DnsResponse, now: Tim
         return if response.authoritative || response.negative_ttl().is_some() {
             Outcome::Continue
         } else {
-            Outcome::Lame("neither a referral nor an authoritative negative".into())
+            Outcome::Lame(
+                Lame::Unhelpful,
+                "neither a referral nor an authoritative negative".into(),
+            )
         };
     }
 
@@ -437,7 +630,10 @@ fn classify_shortened(zone: &Name, asked: &Name, response: DnsResponse, now: Tim
         // The same servers are authoritative for a child zone too.
         Outcome::Continue
     } else {
-        Outcome::Fallback("unexpected answer to a shortened query".into())
+        Outcome::Fallback(
+            FallbackKind::Unexpected,
+            "unexpected answer to a shortened query".into(),
+        )
     }
 }
 
@@ -448,7 +644,7 @@ fn done(query: &Query, response: DnsResponse) -> Outcome {
             lookup.query = query.clone();
             Outcome::Done(lookup)
         }
-        Err(error) => Outcome::Lame(error.to_string()),
+        Err(error) => Outcome::Lame(Lame::Malformed, error.to_string()),
     }
 }
 
@@ -1155,6 +1351,152 @@ pub(crate) mod tests {
                 "10.0.0.1 NS example.com.",
                 "10.0.0.1 A a.b.c.d.e.f.example.com.",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resolution_reports_its_cost() {
+        use crate::telemetry::*;
+        let (_, metrics) = capture::record(async {
+            let (net, _) = network(three_level);
+            let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), minimising());
+            tower::Service::call(&mut recursor, lookup("www.example.com."))
+                .await
+                .unwrap();
+            // Again: the cuts are cached, so it starts lower and is cheaper.
+            tower::Service::call(&mut recursor, lookup("www.example.com."))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(metrics.counter(RESOLUTIONS, &[("result", "answer")]), 2);
+        assert_eq!(metrics.histogram(RESOLUTION_QUERIES, &[]), [3.0, 1.0]);
+        assert_eq!(metrics.histogram(RESOLUTION_REFERRALS, &[]), [2.0, 0.0]);
+        assert_eq!(metrics.histogram(RESOLUTION_SECONDS, &[]).len(), 2);
+        assert_eq!(metrics.counter(RESOLUTION_START, &[("from", "roots")]), 1);
+        assert_eq!(metrics.counter(RESOLUTION_START, &[("from", "cache")]), 1);
+        assert_eq!(
+            metrics.counter(
+                CACHE_LOOKUPS,
+                &[("cache", "delegation"), ("result", "miss")]
+            ),
+            1
+        );
+        assert_eq!(
+            metrics.counter(CACHE_LOOKUPS, &[("cache", "delegation"), ("result", "hit")]),
+            1
+        );
+        assert_eq!(
+            metrics.counter(UPSTREAM_REPLIES, &[("outcome", "referral")]),
+            2
+        );
+        assert_eq!(
+            metrics.counter(UPSTREAM_REPLIES, &[("outcome", "answer")]),
+            2
+        );
+        assert_eq!(metrics.counter(MINIMISATION, &[("event", "shortened")]), 2);
+    }
+
+    #[tokio::test]
+    async fn failures_are_reported_by_reason() {
+        use crate::telemetry::*;
+        let (_, metrics) = capture::record(async {
+            // Nobody answers.
+            let (net, _) = network(|_, _| Reply::Silent);
+            let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), config());
+            let _ = tower::Service::call(&mut recursor, lookup("example.com.")).await;
+
+            // Too small a budget.
+            let (net, _) = network(three_level);
+            let small = RecursorConfig {
+                max_queries: 1,
+                ..config()
+            };
+            let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), small);
+            let _ = tower::Service::call(&mut recursor, lookup("www.example.com.")).await;
+        })
+        .await;
+        assert_eq!(metrics.counter(RESOLUTIONS, &[("result", "servfail")]), 2);
+        assert_eq!(
+            metrics.counter(RESOLUTION_FAILURES, &[("reason", "unreachable")]),
+            1
+        );
+        assert_eq!(
+            metrics.counter(RESOLUTION_FAILURES, &[("reason", "budget")]),
+            1
+        );
+        assert_eq!(
+            metrics.counter(UPSTREAM_REPLIES, &[("outcome", "transport_error")]),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn minimisation_fallbacks_are_reported_by_kind() {
+        use crate::telemetry::*;
+        let (_, metrics) = capture::record(async {
+            let (net, _) = network(|_, query| {
+                if query.name().num_labels() < 3 {
+                    nxdomain(".")
+                } else {
+                    answer_a("www.example.com.", "192.0.2.80")
+                }
+            });
+            let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), minimising());
+            tower::Service::call(&mut recursor, lookup("www.example.com."))
+                .await
+                .unwrap();
+
+            // Cut off after one short query.
+            let (net, _) = network(|_, query| {
+                if query.query_type() == RecordType::NS {
+                    nxdomain_nodata(".")
+                } else {
+                    answer_a("a.b.c.d.example.com.", "192.0.2.1")
+                }
+            });
+            let cut = RecursorConfig {
+                max_minimised: 1,
+                ..minimising()
+            };
+            let mut recursor = Recursor::new(net, no_ns_addr(), cache(), roots(ROOT), cut);
+            tower::Service::call(&mut recursor, lookup("a.b.c.d.example.com."))
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(
+            metrics.counter(MINIMISATION, &[("event", "fallback_nxdomain")]),
+            1
+        );
+        assert_eq!(metrics.counter(MINIMISATION, &[("event", "continue")]), 1);
+        assert_eq!(metrics.counter(MINIMISATION, &[("event", "cutoff")]), 1);
+    }
+
+    #[tokio::test]
+    async fn nameserver_lookups_are_counted() {
+        use crate::telemetry::{NS_ADDR, capture};
+        let (_, metrics) = capture::record(async {
+            let (net, _) = network(|server, query| match server.to_string().as_str() {
+                ROOT => referral_to(
+                    "example.com.",
+                    &[("ns1.example.com.", None), ("ns.hosting.net.", None)],
+                ),
+                _ => answer_a(&query.name().to_string(), "192.0.2.1"),
+            });
+            let ns_addr = service_fn(|_: NsLookup| async { Ok(vec![ip("10.9.9.9")]) });
+            let mut recursor = Recursor::new(net, ns_addr, cache(), roots(ROOT), config());
+            tower::Service::call(&mut recursor, lookup("example.com."))
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(metrics.counter(NS_ADDR, &[("result", "found")]), 1);
+        // The in-zone name is never looked up, only counted.
+        assert_eq!(
+            metrics.counter(NS_ADDR, &[("result", "skipped_in_zone")]),
+            1
         );
     }
 }

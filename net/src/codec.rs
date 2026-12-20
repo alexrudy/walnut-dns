@@ -356,12 +356,12 @@ where
                 let mut decoder = BinDecoder::new(src);
                 match Header::read(&mut decoder) {
                     Ok(header) => {
-                        debug!("Failed to parse message, sending error: {error}");
+                        debug!(%error, "failed to parse message, sending error");
                         src.advance(length);
                         Ok(Some(MessageDecoded::Failed(header, ResponseCode::FormErr)))
                     }
                     Err(_) => {
-                        debug!("Failed to parse header: {error}");
+                        debug!(%error, "failed to parse header");
                         Err(CodecError::DropMessage(error, length))
                     }
                 }

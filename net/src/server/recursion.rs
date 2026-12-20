@@ -24,6 +24,8 @@
 //! authoritative data is still served, and everything else is REFUSED, just as
 //! a server without a recursor behaves.
 
+use crate::telemetry;
+use ::metrics::counter;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::task::{Context, Poll};
@@ -156,10 +158,23 @@ where
     }
 
     fn call(&mut self, request: Decoded<Message>) -> Self::Future {
-        let allowed = self.config.permits(request.peer());
+        let peer = request.peer();
+        let allowed = self.config.permits(peer);
         let mut message = request.into_inner();
         let asked = message.metadata.recursion_desired;
+        counter!(
+            telemetry::RECURSION_REQUESTS,
+            "client" => if allowed { "allowed" } else { "denied" },
+            "rd" => if asked { "set" } else { "clear" },
+        )
+        .increment(1);
         if !allowed {
+            if asked {
+                // The address is the point of this message: an operator asks
+                // "why was my client refused?". Kept at debug, since anyone on
+                // the internet can send these.
+                tracing::debug!(?peer, "recursion denied");
+            }
             message.metadata.recursion_desired = false;
         }
 
@@ -255,16 +270,24 @@ where
 
         Box::pin(async move {
             let local = primary.call(query.clone()).await?;
-            if !query.recursion_desired() || !is_not_served(&local) {
+            if !is_not_served(&local) {
+                counter!(telemetry::RECURSIVE_FALLBACK, "result" => "local").increment(1);
+                return Ok(local);
+            }
+            if !query.recursion_desired() {
+                counter!(telemetry::RECURSIVE_FALLBACK, "result" => "refused").increment(1);
                 return Ok(local);
             }
 
             tracing::trace!(name = %query.name(), "not authoritative, recursing");
             let context = ResolveContext::with_deadline(Instant::now() + timeout);
-            let mut lookup = ready(&mut recursor)
+            let result = ready(&mut recursor)
                 .await?
                 .call(query.with_context(context))
-                .await?;
+                .await;
+            let label = if result.is_ok() { "recursed" } else { "error" };
+            counter!(telemetry::RECURSIVE_FALLBACK, "result" => label).increment(1);
+            let mut lookup = result?;
             lookup.metadata.authoritative = false;
             lookup.metadata.authentic_data = false;
             Ok(lookup)
@@ -596,5 +619,52 @@ mod tests {
         assert_eq!(response.metadata.response_code, ResponseCode::Refused);
         assert!(!response.metadata.recursion_available);
         assert_eq!(asked.lock().len(), before);
+    }
+
+    #[tokio::test]
+    async fn the_gate_and_fallback_report_what_they_did() {
+        use crate::telemetry::{RECURSION_REQUESTS, RECURSIVE_FALLBACK, capture};
+        let (_, metrics) = capture::record(async {
+            let (recursor, _) = recursor();
+            let mut server = ServiceBuilder::new()
+                .layer(RecursionGateLayer::new(RecursionConfig::default()))
+                .layer(MessageMetadataLayer::new())
+                .layer(ValidateRequestLayer::new())
+                .layer(ValidateLookupLayer::new())
+                .layer(RecursiveFallbackLayer::new(
+                    recursor,
+                    Duration::from_secs(10),
+                ))
+                .service(catalog().await);
+            for (qname, peer) in [
+                ("example.com.", "127.0.0.1"),
+                ("www.local.test.", "127.0.0.1"),
+                ("example.com.", "203.0.113.9"),
+            ] {
+                let mut message = Message::query();
+                message.metadata.recursion_desired = true;
+                message.add_query(Query::query(name(qname), RecordType::A));
+                let request = Decoded::new(message, Bytes::new()).with_peer(addr(peer));
+                server.ready().await.unwrap().call(request).await.unwrap();
+            }
+        })
+        .await;
+        let requests =
+            |client| metrics.counter(RECURSION_REQUESTS, &[("client", client), ("rd", "set")]);
+        assert_eq!((requests("allowed"), requests("denied")), (2, 1));
+        let fallback = |result| metrics.counter(RECURSIVE_FALLBACK, &[("result", result)]);
+        assert_eq!(fallback("recursed"), 1);
+        assert_eq!(fallback("local"), 1);
+        // The stranger's RD never reached the fallback, so it was refused.
+        assert_eq!(fallback("refused"), 1);
+
+        let responses = |code: ResponseCode| {
+            metrics.counter(
+                crate::telemetry::SERVER_RESPONSES,
+                &[("rcode", &code.to_string())],
+            )
+        };
+        assert_eq!(responses(ResponseCode::NoError), 2);
+        assert_eq!(responses(ResponseCode::Refused), 1);
     }
 }

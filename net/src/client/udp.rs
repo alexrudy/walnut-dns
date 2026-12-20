@@ -1,3 +1,5 @@
+use crate::telemetry;
+use ::metrics::counter;
 use std::future::Ready;
 use std::io;
 use std::net::SocketAddr;
@@ -269,10 +271,18 @@ impl Future for DnsUdpConnectionFuture {
         let this = self.project();
         match ready!(this.future.poll(cx)) {
             Ok((response, source)) if source == *this.destination => Poll::Ready(Ok(response)),
-            Ok((_, source)) => Poll::Ready(Err(DnsClientError::InvalidResponse(format!(
-                "response from {source}, but the request was sent to {}",
-                this.destination
-            )))),
+            Ok((_, source)) => {
+                counter!(telemetry::RESPONSES_INVALID, "reason" => "wrong_source").increment(1);
+                tracing::debug!(
+                    dns.address = %this.destination,
+                    source = %source,
+                    "response from the wrong address"
+                );
+                Poll::Ready(Err(DnsClientError::InvalidResponse(format!(
+                    "response from {source}, but the request was sent to {}",
+                    this.destination
+                ))))
+            }
             Err(error) => Poll::Ready(Err(DnsClientError::Protocol(error.into()))),
         }
     }

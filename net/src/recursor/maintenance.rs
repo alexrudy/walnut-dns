@@ -7,9 +7,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ::metrics::counter;
 use jiff::Timestamp;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+
+use crate::telemetry;
 
 use super::delegation::DelegationCache;
 use crate::cache::DnsCache;
@@ -47,11 +50,17 @@ where
             let now = Timestamp::now();
             match delegations.cleanup(now).await {
                 Ok(()) => debug!("cleaned up delegations"),
-                Err(error) => warn!(%error, "delegation cleanup failed"),
+                Err(error) => {
+                    counter!(telemetry::CLEANUP_FAILURES, "cache" => "delegation").increment(1);
+                    warn!(%error, "delegation cleanup failed");
+                }
             }
             match answers.cleanup(now).await {
                 Ok(()) => debug!("cleaned up answers"),
-                Err(error) => warn!(%error, "answer cache cleanup failed"),
+                Err(error) => {
+                    counter!(telemetry::CLEANUP_FAILURES, "cache" => "answer").increment(1);
+                    warn!(%error, "answer cache cleanup failed");
+                }
             }
         }
     });

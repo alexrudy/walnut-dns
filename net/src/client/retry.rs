@@ -1,15 +1,20 @@
 //! Retrying an exchange which failed in transit.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use tower::ServiceExt as _;
 
+use ::metrics::{counter, histogram};
+
 use super::DnsClientError;
 use super::exchange::ExchangeRequest;
 use crate::messages::DnsResponse;
+use crate::telemetry;
 
 /// How many times, and for how long, to try an exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -107,9 +112,12 @@ where
             None => config.timeout,
         };
 
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
         let exchange = async move {
             let mut last_error = DnsClientError::Timeout;
             for attempt in 1..=attempts {
+                counted.store(attempt, Ordering::Relaxed);
                 match inner.ready().await?.call(request.clone()).await {
                     Ok(response) => return Ok(response),
                     Err(error) if error.is_transport_failure() => {
@@ -123,9 +131,20 @@ where
         };
 
         Box::pin(async move {
-            tokio::time::timeout(timeout, exchange)
+            let started = Instant::now();
+            let result = tokio::time::timeout(timeout, exchange)
                 .await
-                .unwrap_or(Err(DnsClientError::Timeout))
+                .unwrap_or(Err(DnsClientError::Timeout));
+
+            let outcome = match &result {
+                Ok(_) => "ok",
+                Err(DnsClientError::Timeout) => "timeout",
+                Err(_) => "error",
+            };
+            counter!(telemetry::EXCHANGES, "outcome" => outcome).increment(1);
+            histogram!(telemetry::EXCHANGE_SECONDS).record(started.elapsed().as_secs_f64());
+            histogram!(telemetry::EXCHANGE_TRIES).record(tries.load(Ordering::Relaxed) as f64);
+            result
         })
     }
 }
@@ -266,5 +285,27 @@ mod tests {
         let config: RetryConfig =
             toml_edit::de::from_str("attempts = 3\ntimeout = \"1500ms\"").unwrap();
         assert_eq!(config, RetryConfig::new(3, Duration::from_millis(1500)));
+    }
+
+    #[tokio::test]
+    async fn exchanges_are_counted_and_timed() {
+        use crate::telemetry::{EXCHANGE_SECONDS, EXCHANGE_TRIES, EXCHANGES, capture};
+        let (_, metrics) = capture::record(async {
+            let (service, _) = flaky(1, || DnsClientError::Closed);
+            Retry::new(service, RetryConfig::default())
+                .call(request())
+                .await
+                .unwrap();
+            let (service, _) = flaky(10, || DnsClientError::Closed);
+            Retry::new(service, RetryConfig::new(3, Duration::from_secs(5)))
+                .call(request())
+                .await
+                .unwrap_err();
+        })
+        .await;
+        assert_eq!(metrics.counter(EXCHANGES, &[("outcome", "ok")]), 1);
+        assert_eq!(metrics.counter(EXCHANGES, &[("outcome", "error")]), 1);
+        assert_eq!(metrics.histogram(EXCHANGE_TRIES, &[]), [2.0, 3.0]);
+        assert_eq!(metrics.histogram(EXCHANGE_SECONDS, &[]).len(), 2);
     }
 }

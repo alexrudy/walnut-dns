@@ -87,11 +87,17 @@ impl From<self::pool::Pool> for ConnectionManager {
 impl ConnectionManager {
     /// Get the underlying conneciton
     pub async fn get(&self) -> Result<Connection<'_>> {
-        match &self.inner {
+        // The time to get a connection is the time spent behind other users
+        // of the database, which is what contention looks like.
+        let started = std::time::Instant::now();
+        let connection = match &self.inner {
             #[cfg(feature = "pool")]
             InnerConnectionManager::Pool(pool) => pool.get().await.map(Connection::pool),
             InnerConnectionManager::Single(locked) => Ok(Connection::single(locked.lock())),
-        }
+        };
+        ::metrics::histogram!(crate::telemetry::SQLITE_WAIT_SECONDS)
+            .record(started.elapsed().as_secs_f64());
+        connection
     }
 
     pub async fn get_owned(&self) -> Result<Connection<'static>> {

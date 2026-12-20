@@ -12,7 +12,7 @@ use futures::{Sink, Stream, TryStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 use tracing::instrument::Instrumented;
-use tracing::{Instrument, debug, debug_span, trace, trace_span, warn};
+use tracing::{Instrument, debug, debug_span, trace, trace_span};
 
 use crate::codec::{CodecError, DnsCodec, DnsCodecRecovery, DnsRequest};
 use crate::error::HickoryError;
@@ -295,14 +295,14 @@ where
 
                 Some(Err(CodecError::DropMessage(error, _)))
                 | Some(Err(CodecError::Protocol(error))) => {
-                    trace!("Dropping message, codec error: {error}");
+                    trace!(%error, "dropping message, codec error");
                 }
                 Some(Err(CodecError::IO(error))) => {
                     trace!("Codec IO Error");
                     return Err(HickoryError::Recv(error)).into();
                 }
                 Some(Err(CodecError::FailedMessage(_, response_code))) => {
-                    trace!("Dropping message, codec error: {response_code}");
+                    trace!(%response_code, "dropping message, codec error");
                 }
                 None => {
                     trace!("Codec Empty");
@@ -327,8 +327,13 @@ where
                     trace!(id=%message.metadata.id, "Service provided response");
                     return Ok(Some((message, addr))).into();
                 }
+                // Anyone can send a request which fails without a response, so
+                // this is not worth a warning. A panic in a handler is.
+                Some(Err(error @ HickoryError::Panic(_))) => {
+                    tracing::error!(%error, "request handler panicked");
+                }
                 Some(Err(error)) => {
-                    warn!("Task encountered an unhandled error: {error}");
+                    debug!(%error, "request ended without a response");
                 }
                 None => return Ok(None).into(),
             }
@@ -390,7 +395,7 @@ where
         loop {
             // Write as much as we can before pending.
             if let Poll::Ready(Err(error)) = self.as_mut().poll_write(cx) {
-                debug!("Write error: {error}");
+                debug!(%error, "write error");
                 return Err(error).into();
             };
 
@@ -407,12 +412,12 @@ where
                     // but it will register a wakeup when the taks completes.
                     Poll::Ready(Ok(ReadAction::Spawned)) => {
                         if let Err(error) = ready!(self.as_mut().poll_write(cx)) {
-                            debug!("Write error: {error}");
+                            debug!(%error, "write error");
                             return Err(error).into();
                         }
                     }
                     Poll::Ready(Err(error)) => {
-                        debug!("Read error: {error}");
+                        debug!(%error, "read error");
                         return Err(error).into();
                     }
                     Poll::Pending if self.tasks.is_empty() => {
@@ -420,7 +425,7 @@ where
                         // in the outbound buffer.
                         ready!(self.as_mut().project().codec.poll_flush(cx)).inspect_err(
                             |error| {
-                                debug!("Flush error: {error}");
+                                debug!(%error, "flush error");
                             },
                         )?;
                         return Poll::Pending;

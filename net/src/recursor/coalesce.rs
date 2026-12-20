@@ -14,6 +14,8 @@
 //! A joined caller shares the first caller's result, and with it the first
 //! caller's budget and deadline; it is not charged anything itself.
 
+use crate::telemetry;
+use ::metrics::counter;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,6 +131,7 @@ where
 
     fn call(&mut self, query: DnsQuery) -> Self::Future {
         if query.context().depth() > 0 {
+            counter!(telemetry::COALESCE, "role" => "bypassed").increment(1);
             return Box::pin(self.inner.call(query));
         }
 
@@ -137,8 +140,12 @@ where
         let (id, flight) = {
             let mut flights = table.flights.lock();
             match flights.get(&key) {
-                Some((id, flight)) => (*id, flight.clone()),
+                Some((id, flight)) => {
+                    counter!(telemetry::COALESCE, "role" => "joined").increment(1);
+                    (*id, flight.clone())
+                }
                 None => {
+                    counter!(telemetry::COALESCE, "role" => "leader").increment(1);
                     let clone = self.inner.clone();
                     let mut inner = std::mem::replace(&mut self.inner, clone);
                     let future = inner.call(query);
@@ -285,5 +292,28 @@ mod tests {
         a.unwrap();
         b.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn roles_are_counted() {
+        use crate::telemetry::{COALESCE, capture};
+        let (_, metrics) = capture::record(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let service = Coalesce::new(slow(calls, false));
+            let parent = query("example.com.");
+            let child = parent.child(Query::query(
+                "other.example.".parse().unwrap(),
+                RecordType::A,
+            ));
+            let _ = tokio::join!(
+                service.clone().oneshot(parent.clone()),
+                service.clone().oneshot(parent),
+                service.clone().oneshot(child),
+            );
+        })
+        .await;
+        assert_eq!(metrics.counter(COALESCE, &[("role", "leader")]), 1);
+        assert_eq!(metrics.counter(COALESCE, &[("role", "joined")]), 1);
+        assert_eq!(metrics.counter(COALESCE, &[("role", "bypassed")]), 1);
     }
 }
