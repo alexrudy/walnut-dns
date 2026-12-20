@@ -27,7 +27,7 @@ ask-upstream name type="A":
 
 # A name which does not exist: a negative answer, with the SOA that makes it cacheable
 query-nxdomain:
-    {{walnut}} --cfg walnut.local.toml this-name-does-not-exist.example.com. A
+    {{walnut}} --cfg walnut.local.toml this-name-does-not-exist.invalid. A
 
 # A CNAME chain, followed to its address
 query-cname:
@@ -76,13 +76,13 @@ serve-recursive: demo-load
 serve-recursive-denied: demo-load
     {{server}} --db {{demo-db}} --port {{demo-port}} --recursive --allow-recursion 10.0.0.0/8
 
-# Ask the demo server (needs `dig`): `just ask example.com. MX`
+# Ask the demo server: `just ask example.com. MX`
 ask name type="A":
-    dig +noall +comments +answer +authority -p {{demo-port}} @127.0.0.1 {{name}} {{type}}
+    {{walnut}} --server 127.0.0.1:{{demo-port}} {{name}} {{type}}
 
 # Ask without RD set: a server must not recurse for this, whoever you are
 ask-norecurse name type="A":
-    dig +norecurse +noall +comments +answer +authority -p {{demo-port}} @127.0.0.1 {{name}} {{type}}
+    {{walnut}} --server 127.0.0.1:{{demo-port}} --no-recurse {{name}} {{type}}
 
 # Show the server's counters (needs serve-recursive running)
 metrics:
@@ -102,8 +102,7 @@ demo:
     pid=$!
     trap 'kill $pid 2>/dev/null || true' EXIT
     sleep 1
-    ask() { dig +noall +comments +answer +authority -p {{demo-port}} @127.0.0.1 "$@" \
-        | grep -E 'status|^;; flags|^[a-z0-9.-]+\.[[:space:]]' || true; }
+    ask() { target/debug/walnut query --server 127.0.0.1:{{demo-port}} "$@"; }
 
     echo "== 1. Authoritative: a name in the loaded zone (aa flag set)"
     ask example.com. MX
@@ -112,11 +111,11 @@ demo:
     echo; echo "== 3. Not in the zone: resolved recursively from the root (ra flag set, no aa)"
     ask example.org. A
     echo; echo "== 4. Again: answered from the cache, so much faster"
-    dig -p {{demo-port}} @127.0.0.1 example.org. A | grep 'Query time'
+    ask example.org. A | grep Status
     echo; echo "== 5. A name which does not exist: NXDOMAIN, cached negatively"
     ask no-such-name.example.org. A
     echo; echo "== 6. No recursion desired: refused for names we do not serve"
-    dig +norecurse +noall +comments -p {{demo-port}} @127.0.0.1 example.org. A | grep status
+    ask --no-recurse example.org. A | grep Status
 
     echo; echo "== What the server counted"
     curl -s http://{{demo-metrics}}/metrics | grep -E '^walnut_(resolutions_total|resolution_start_total|upstream_replies_total|qname_minimisation_total|cache_lookups_total|recursion_requests_total|recursive_fallback_total|server_responses_total)'

@@ -70,6 +70,14 @@ fn default_max_payload_len() -> u16 {
     DEFAULT_MAX_PAYLOAD
 }
 
+impl ClientConfiguration {
+    /// Set the longest a whole request, with all its retries, may take.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.retry.timeout = timeout;
+        self
+    }
+}
+
 impl From<NameserverConfig> for ClientConfiguration {
     fn from(config: NameserverConfig) -> Self {
         ClientConfiguration {
