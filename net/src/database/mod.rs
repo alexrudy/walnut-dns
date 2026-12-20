@@ -17,6 +17,7 @@ use crate::catalog::{CatalogError, CatalogManager, CatalogStore};
 use walnut_proto::rr::{Name, Zone, ZoneID};
 
 pub mod cache;
+pub mod delegation;
 #[cfg(feature = "__dnssec")]
 pub mod dnssec;
 pub mod journal;
@@ -41,10 +42,13 @@ pub use self::record::RecordPersistence;
 pub use self::zone::ZonePersistence;
 pub use walnut_proto::serialize::sqlite::FromRow;
 
-pub(crate) const MONARCH: StaticMonarchConfiguration<1> = StaticMonarchConfiguration {
+pub(crate) const MONARCH: StaticMonarchConfiguration<2> = StaticMonarchConfiguration {
     name: "walnut",
     enable_foreign_keys: true,
-    migrations: [include_str!("../migrations/01.zone.sql")],
+    migrations: [
+        include_str!("../migrations/01.zone.sql"),
+        include_str!("../migrations/02.delegation.sql"),
+    ],
 };
 
 /// Provides access to a (possibly) pooled connection
