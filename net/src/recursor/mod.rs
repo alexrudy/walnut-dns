@@ -10,4 +10,5 @@
 //! Request -> Recursor -> Queue -> Resolver -> CName
 
 pub mod cname;
+pub mod delegation;
 pub mod limit;
