@@ -33,6 +33,15 @@ query-nxdomain:
 query-cname:
     {{walnut}} --cfg walnut.local.toml www.github.com. A
 
+# The same question over each transport, one server per line (DoT and DoH need `--features tls-ring,h2-ring`)
+query-transports name="example.com.":
+    #!/usr/bin/env bash
+    set -u
+    for server in udp://1.1.1.1 tcp://1.1.1.1 tls://cloudflare-dns.com@1.1.1.1 https://dns.google@8.8.8.8; do
+        echo "== $server"
+        cargo run -q --features=cli,tls-ring,h2-ring --bin walnut -- query --server "$server" {{name}} A | grep -E 'Status|^[a-z0-9.-]+ [0-9]+ A' || true
+    done
+
 # A few record types for one domain
 query-types domain="example.com.":
     #!/usr/bin/env bash
