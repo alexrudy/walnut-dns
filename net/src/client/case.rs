@@ -112,9 +112,36 @@ fn restore(
     sent: &[Name],
     original: &[Name],
 ) -> Result<DnsResponse, DnsClientError> {
+    // A server compresses the names in its answer against the question, so the tail of a name
+    // (`example.org.` in the SOA owner, or in `ns1.example.org.`) comes back spelled like the
+    // randomized question. Whatever tail a name shares with a sent name gets the caller's case.
     let restore = |name: &mut Name| {
-        if let Some((_, original)) = sent.iter().zip(original).find(|(sent, _)| *sent == &*name) {
-            *name = original.clone();
+        let labels: Vec<&[u8]> = name.iter().collect();
+        let best = sent
+            .iter()
+            .zip(original)
+            .map(|(sent, original)| {
+                let shared = labels
+                    .iter()
+                    .rev()
+                    .zip(sent.iter().collect::<Vec<_>>().iter().rev())
+                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                    .count();
+                (shared, original)
+            })
+            .max_by_key(|(shared, _)| *shared);
+        let Some((shared @ 1.., original)) = best else {
+            return;
+        };
+
+        let original: Vec<&[u8]> = original.iter().collect();
+        let kept = labels.len() - shared;
+        let restored = labels[..kept]
+            .iter()
+            .chain(&original[original.len() - shared..])
+            .copied();
+        if let Ok(restored) = Name::from_labels(restored) {
+            *name = restored;
         }
     };
 
@@ -128,7 +155,10 @@ fn restore(
         .iter_mut()
         .chain(message.authorities.iter_mut())
         .chain(message.additionals.iter_mut())
-        .for_each(|record| restore(&mut record.name_labels));
+        .for_each(|record| {
+            restore(&mut record.name_labels);
+            record.rdata.map_names(restore);
+        });
     Ok(DnsResponse::from_message(message)?)
 }
 
@@ -294,6 +324,107 @@ mod tests {
         assert!(seen.lock()[0].0.eq_ignore_ascii_case(NAME));
         assert!(response.queries[0].name.eq_case(&original()));
         assert_eq!(seen.lock().len(), 1);
+    }
+
+    #[test]
+    fn restores_the_case_of_names_which_are_parents_of_the_question() {
+        use walnut_proto::rr::{RData, Record, rdata::A};
+
+        let original = vec![original()];
+        let mut sent = original[0].clone();
+        sent.randomize_label_case();
+
+        // The owner of a record in the zone above the question, as compression would spell it:
+        // like the question, not like the name the caller asked for.
+        let apex = sent.trim_to(2);
+        let unrelated: Name = "OtHeR.net.".parse().unwrap();
+
+        let mut message = Message::query();
+        message.metadata.message_type = MessageType::Response;
+        message.add_query(Query::query(sent.clone(), RecordType::A));
+        message.add_answer(Record::from_rdata(
+            sent.clone(),
+            300.into(),
+            RData::A(A::new(192, 0, 2, 1)),
+        ));
+        message.add_authority(Record::from_rdata(
+            apex,
+            300.into(),
+            RData::A(A::new(192, 0, 2, 2)),
+        ));
+        message.add_authority(Record::from_rdata(
+            unrelated.clone(),
+            300.into(),
+            RData::A(A::new(192, 0, 2, 3)),
+        ));
+
+        let response = restore(
+            DnsResponse::from_message(message).unwrap(),
+            &[sent],
+            &original,
+        )
+        .unwrap();
+
+        assert!(response.queries[0].name.eq_case(&original[0]));
+        assert!(response.answers[0].name().eq_case(&original[0]));
+        assert!(
+            response.authorities[0]
+                .name()
+                .eq_case(&"example.com.".parse().unwrap())
+        );
+        // Names which are not related to the question are left as they were sent.
+        assert!(response.authorities[1].name().eq_case(&unrelated));
+    }
+
+    #[test]
+    fn restores_the_case_of_names_inside_record_data() {
+        use walnut_proto::rr::rdata::{CNAME, MX, NS, SOA};
+        use walnut_proto::rr::{RData, Record};
+
+        let original = vec![original()];
+        let mut sent = original[0].clone();
+        sent.randomize_label_case();
+        // In the zone of the question, but not the question itself.
+        let host = |label: &str| -> Name {
+            Name::from_labels([label.as_bytes()])
+                .unwrap()
+                .append_name(&sent.trim_to(2))
+                .unwrap()
+        };
+
+        let mut message = Message::query();
+        message.metadata.message_type = MessageType::Response;
+        message.add_query(Query::query(sent.clone(), RecordType::A));
+        for rdata in [
+            RData::NS(NS(host("ns1"))),
+            RData::CNAME(CNAME(host("target"))),
+            RData::MX(MX::new(10, host("mail"))),
+            RData::SOA(SOA::new(host("ns1"), host("hostmaster"), 1, 2, 3, 4, 5)),
+        ] {
+            message.add_authority(Record::from_rdata(sent.trim_to(2), 300.into(), rdata));
+        }
+
+        let response = restore(
+            DnsResponse::from_message(message).unwrap(),
+            &[sent],
+            &original,
+        )
+        .unwrap();
+
+        let zone: Name = "example.com.".parse().unwrap();
+        let mut names = Vec::new();
+        for record in &response.authorities {
+            let mut rdata = record.rdata().clone();
+            rdata.map_names(|name| names.push(name.clone()));
+        }
+        assert_eq!(names.len(), 5);
+        for name in names {
+            // The label we made up has its own case; the zone it is in is the caller's.
+            assert!(
+                name.base_name().eq_case(&zone),
+                "{name} is not in {zone} with the caller's case"
+            );
+        }
     }
 
     #[tokio::test]

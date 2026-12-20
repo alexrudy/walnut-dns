@@ -839,6 +839,39 @@ pub enum RData {
 }
 
 impl RData {
+    /// Apply `f` to every domain name inside this record data (not the owner name of the record).
+    ///
+    /// This covers the names a resolver meets in practice: the targets of `NS`, `CNAME`, `PTR`,
+    /// `ANAME`, `MX`, `SRV`, `NAPTR`, `SVCB` and `HTTPS`, and both names of an `SOA`. Types which
+    /// hold no names are left alone, and so are the names inside DNSSEC data (the signer of an
+    /// `RRSIG`, the next name of an `NSEC`), which are covered by a signature and so must not be
+    /// rewritten.
+    ///
+    /// ```
+    /// use walnut_proto::rr::{RData, rdata::CNAME, Name};
+    ///
+    /// let mut data = RData::CNAME(CNAME("www.Example.com.".parse().unwrap()));
+    /// data.map_names(|name| *name = name.to_lowercase());
+    /// assert!(data.as_cname().unwrap().0.eq_case(&"www.example.com.".parse::<Name>().unwrap()));
+    /// ```
+    pub fn map_names(&mut self, mut f: impl FnMut(&mut Name)) {
+        match self {
+            RData::NS(NS(name))
+            | RData::CNAME(CNAME(name))
+            | RData::PTR(PTR(name))
+            | RData::ANAME(ANAME(name)) => f(name),
+            RData::MX(mx) => f(&mut mx.exchange),
+            RData::SOA(soa) => {
+                f(&mut soa.mname);
+                f(&mut soa.rname);
+            }
+            RData::SRV(srv) => f(&mut srv.target),
+            RData::NAPTR(naptr) => f(&mut naptr.replacement),
+            RData::SVCB(svcb) | RData::HTTPS(HTTPS(svcb)) => f(&mut svcb.target_name),
+            _ => {}
+        }
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         let mut buf: Vec<u8> = Vec::new();
         {
@@ -1363,6 +1396,45 @@ mod tests {
     use crate::rr::domain::Name;
     use crate::rr::rdata::{MX, SOA, SRV, TXT};
     use crate::serialize::binary::bin_tests::test_emit_data_set;
+
+    #[test]
+    fn map_names_visits_every_name_in_the_data() {
+        let name = |s: &str| Name::from_str(s).unwrap();
+        let counted = |mut data: RData| {
+            let mut seen = Vec::new();
+            data.map_names(|n| seen.push(n.clone()));
+            seen
+        };
+
+        assert_eq!(counted(RData::NS(NS(name("a.")))), [name("a.")]);
+        assert_eq!(counted(RData::PTR(PTR(name("a.")))), [name("a.")]);
+        assert_eq!(
+            counted(RData::MX(MX::new(1, name("mail.")))),
+            [name("mail.")]
+        );
+        assert_eq!(
+            counted(RData::SRV(SRV::new(1, 2, 3, name("srv.")))),
+            [name("srv.")]
+        );
+        assert_eq!(
+            counted(RData::SOA(SOA::new(name("m."), name("r."), 1, 2, 3, 4, 5))),
+            [name("m."), name("r.")]
+        );
+        assert!(counted(RData::A(A::new(192, 0, 2, 1))).is_empty());
+        assert!(counted(RData::TXT(TXT::new(vec!["x".into()]))).is_empty());
+    }
+
+    #[test]
+    fn map_names_can_rewrite_names() {
+        let mut data = RData::MX(MX::new(1, Name::from_str("Mail.Example.COM.").unwrap()));
+        data.map_names(|name| *name = name.to_lowercase());
+        assert!(
+            data.as_mx()
+                .unwrap()
+                .exchange
+                .eq_case(&Name::from_str("mail.example.com.").unwrap())
+        );
+    }
 
     fn get_data() -> Vec<(RData, Vec<u8>)> {
         vec![
