@@ -85,6 +85,7 @@ pub struct DnsQuery {
     query: Query,
     edns: Option<Edns>,
     context: ResolveContext,
+    recursion_desired: bool,
 }
 
 impl DnsQuery {
@@ -93,7 +94,22 @@ impl DnsQuery {
             query,
             edns,
             context: ResolveContext::new(),
+            recursion_desired: true,
         }
+    }
+
+    /// Whether the client asked for recursion (the RD bit). A server decides,
+    /// from this and its own policy, whether to resolve names it is not
+    /// authoritative for. Queries made directly of a resolver want recursion,
+    /// so this is true unless set otherwise.
+    pub fn recursion_desired(&self) -> bool {
+        self.recursion_desired
+    }
+
+    /// Set whether the client asked for recursion.
+    pub fn with_recursion_desired(mut self, recursion_desired: bool) -> Self {
+        self.recursion_desired = recursion_desired;
+        self
     }
 
     /// Replace the resolution context.
@@ -115,6 +131,7 @@ impl DnsQuery {
             query,
             edns: self.edns.clone(),
             context: self.context.descend(),
+            recursion_desired: self.recursion_desired,
         }
     }
 
@@ -151,7 +168,8 @@ impl TryFrom<Message> for DnsQuery {
             .next()
             .ok_or(DecodeError::BadQueryCount(0))?;
         let edns = message.edns;
-        Ok(DnsQuery::new(query, edns))
+        let recursion_desired = message.metadata.recursion_desired;
+        Ok(DnsQuery::new(query, edns).with_recursion_desired(recursion_desired))
     }
 }
 

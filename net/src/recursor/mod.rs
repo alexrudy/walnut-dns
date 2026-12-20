@@ -15,5 +15,6 @@ pub mod delegation;
 pub mod iterate;
 pub mod limit;
 pub mod nsaddr;
+pub mod stack;
 
 pub use self::iterate::{NsLookup, Recursor, RecursorConfig};

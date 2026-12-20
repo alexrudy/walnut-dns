@@ -1,14 +1,19 @@
-use std::{net::IpAddr, path::PathBuf};
+use std::{net::IpAddr, path::PathBuf, sync::Arc};
 
-use chateau::server::Server;
+use chateau::{server::Server, services::SharedService};
 use clap::arg;
 use tracing_subscriber::EnvFilter;
 use walnut_dns::{
     Catalog, SqliteStore,
     authority::AnyPolicy,
+    client::channel::ChannelManager,
+    database::{ConnectionManager, cache::SQLiteCache, delegation::SQLiteDelegationCache},
+    error::HickoryError,
     messages::server::Decoded,
+    recursor::stack::RecursiveResolverConfiguration,
     server::{
         CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
+        recursion::{RecursionConfig, RecursionGateLayer, RecursiveFallbackLayer},
         stream::DnsOverStream,
         udp::{DnsOverUdp, UdpListener},
     },
@@ -43,6 +48,21 @@ async fn main() -> Result<(), ()> {
             arg!(--"any-policy" <POLICY> "How to answer queries of type ANY (RFC 8482)")
                 .value_parser(clap::builder::PossibleValuesParser::new(AnyPolicy::NAMES))
                 .default_value("full"),
+        )
+        .arg(
+            arg!(--recursive "Resolve names this server is not authoritative for, for permitted clients")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            arg!(--"allow-recursion" <NETWORK> "A network whose clients may recurse, like 192.168.0.0/16. May be repeated. Default: loopback only")
+                .requires("recursive")
+                .action(clap::ArgAction::Append)
+                .value_parser(clap::value_parser!(ipnet::IpNet)),
+        )
+        .arg(
+            arg!(--cache <PATH> "SQLite file for the recursive caches. Default: in memory")
+                .requires("recursive")
+                .value_parser(clap::value_parser!(PathBuf)),
         );
 
     let args = cmd.get_matches();
@@ -58,7 +78,19 @@ async fn main() -> Result<(), ()> {
         .parse()
         .expect("any-policy was validated by clap");
 
-    if let Err(error) = server(*address, *port, db, any_policy).await {
+    let recursion = args.get_flag("recursive").then(|| {
+        let mut config = RecursionConfig::default();
+        if let Some(networks) = args.get_many::<ipnet::IpNet>("allow-recursion") {
+            config = RecursionConfig::deny_all();
+            for network in networks {
+                config = config.allow(*network);
+            }
+        }
+        config
+    });
+    let cache = args.get_one::<PathBuf>("cache");
+
+    if let Err(error) = server(*address, *port, db, any_policy, recursion, cache).await {
         eprintln!("{error}");
         Err(())
     } else {
@@ -71,18 +103,52 @@ async fn server(
     port: u16,
     db: &PathBuf,
     any_policy: AnyPolicy,
+    recursion: Option<RecursionConfig>,
+    cache: Option<&PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let connection = rusqlite::Connection::open(db)?;
     let store = SqliteStore::new(connection.into()).await?;
     let catalog = Catalog::new(store).with_any_policy(any_policy);
 
-    let catalog_svc = tower::ServiceBuilder::new()
-        .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(MessageMetadataLayer::new())
-        .layer(EdnsLayer::new())
-        .layer(ValidateRequestLayer::new())
-        .layer(ValidateLookupLayer::new())
-        .service(CatalogService::new(catalog));
+    let catalog_svc: SharedService<Decoded<Message>, Message, HickoryError> = match recursion {
+        None => SharedService::new(
+            tower::ServiceBuilder::new()
+                .map_request(|incoming: Decoded<Message>| incoming.into_inner())
+                .layer(MessageMetadataLayer::new())
+                .layer(EdnsLayer::new())
+                .layer(ValidateRequestLayer::new())
+                .layer(ValidateLookupLayer::new())
+                .service(CatalogService::new(catalog)),
+        ),
+        Some(recursion) => {
+            let cache_connection = match cache {
+                Some(path) => rusqlite::Connection::open(path)?,
+                None => rusqlite::Connection::open_in_memory()?,
+            };
+            let manager = ConnectionManager::from(cache_connection);
+            let answers = Arc::new(SQLiteCache::new(manager.clone(), Default::default()).await?);
+            let delegations =
+                Arc::new(SQLiteDelegationCache::new(manager, Default::default()).await?);
+            delegations.seed_roots(jiff::Timestamp::now()).await?;
+
+            let resolver = RecursiveResolverConfiguration::default().build(
+                ChannelManager::new(Default::default()),
+                answers,
+                delegations,
+            );
+
+            SharedService::new(
+                tower::ServiceBuilder::new()
+                    .layer(RecursionGateLayer::new(recursion.clone()))
+                    .layer(MessageMetadataLayer::new())
+                    .layer(EdnsLayer::new())
+                    .layer(ValidateRequestLayer::new())
+                    .layer(ValidateLookupLayer::new())
+                    .layer(RecursiveFallbackLayer::new(resolver, recursion.timeout))
+                    .service(CatalogService::new(catalog)),
+            )
+        }
+    };
 
     // Bind both before serving, so a conflict on either fails startup.
     let udp_socket = tokio::net::UdpSocket::bind((address, port)).await?;
