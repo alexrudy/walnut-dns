@@ -4,21 +4,15 @@ use std::time::Duration;
 use clap::arg;
 use jiff::Timestamp;
 use tracing::trace;
-use tracing_subscriber::EnvFilter;
 use walnut_dns::client::ClientConfiguration;
 use walnut_dns::database::cache::SQLiteCache;
 use walnut_dns::messages::DnsRequestOptions;
 use walnut_proto::{op::Query, rr::RecordType};
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), ()> {
-    tracing_subscriber::fmt()
-        .compact()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
-    let cmd = clap::Command::new("walnut-client")
-        .about("Simple DNS Client")
+/// The `query` command: look up a name using the configured resolvers.
+pub fn command() -> clap::Command {
+    clap::Command::new("query")
+        .about("Look up a DNS name through the configured nameservers")
         .arg(
             arg!(--db <DATABASE> "Path to SQLite Database for cache")
                 .value_parser(clap::value_parser!(PathBuf)),
@@ -32,9 +26,19 @@ async fn main() -> Result<(), ()> {
             arg!([TYPE] "DNS record type to query")
                 .value_parser(clap::value_parser!(RecordType))
                 .default_value("A"),
-        );
+        )
+}
 
-    let args = cmd.get_matches();
+/// Run the `query` command.
+pub fn run(args: &clap::ArgMatches) -> Result<(), ()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| eprintln!("{error}"))?;
+    runtime.block_on(query(args))
+}
+
+async fn query(args: &clap::ArgMatches) -> Result<(), ()> {
     let config_path = args
         .get_one::<PathBuf>("cfg")
         .cloned()
