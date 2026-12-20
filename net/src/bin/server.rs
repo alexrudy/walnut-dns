@@ -26,6 +26,7 @@ async fn main() -> Result<(), ()> {
     // With RUST_LOG unset, a server should still say what it is doing.
     tracing_subscriber::fmt()
         .compact()
+        .with_ansi(use_colour())
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("warn,walnut_dns=info,walnut_server=info")),
@@ -230,4 +231,11 @@ async fn server(
     )?;
     println!("...end");
     Ok(())
+}
+
+/// Colour the log only for a person at a terminal: not in a file or a pipe, and not when
+/// `NO_COLOR` asks for none (<https://no-color.org>).
+fn use_colour() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }

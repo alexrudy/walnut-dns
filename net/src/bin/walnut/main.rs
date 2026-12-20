@@ -16,6 +16,7 @@ mod zone;
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .compact()
+        .with_ansi(use_colour())
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
@@ -37,4 +38,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
     }
+}
+
+/// Colour the log only for a person at a terminal: not in a file or a pipe, and not when
+/// `NO_COLOR` asks for none (<https://no-color.org>).
+fn use_colour() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
