@@ -153,11 +153,7 @@ mod tests {
             use_edns: true,
             ..Default::default()
         };
-        let low = sent(
-            EdnsRequestLayer::with_max_payload(0),
-            request(options.clone()),
-        )
-        .await;
+        let low = sent(EdnsRequestLayer::with_max_payload(0), request(options)).await;
         assert_eq!(low.edns.unwrap().max_payload(), 512);
 
         let high = sent(

@@ -377,6 +377,7 @@ mod tests {
     }
 
     /// Records what the gate lets through.
+    #[allow(clippy::type_complexity)]
     fn gate(
         config: RecursionConfig,
     ) -> (

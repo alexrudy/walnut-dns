@@ -244,6 +244,7 @@ pub(crate) mod capture {
     use std::collections::HashMap;
 
     /// Everything a recorder saw, ready to query.
+    #[allow(clippy::type_complexity)]
     pub struct Captured(HashMap<(MetricKind, String, Vec<(String, String)>), DebugValue>);
 
     /// Run `future` with a recorder installed for this task only, and return
