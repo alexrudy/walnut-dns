@@ -117,11 +117,10 @@ where
             }
 
             let lookup = inner.call(query).await?;
-            if lookup.is_success() || lookup.is_negative() {
-                if let Err(error) = cache.insert(&lookup, Timestamp::now()).await {
+            if (lookup.is_success() || lookup.is_negative())
+                && let Err(error) = cache.insert(&lookup, Timestamp::now()).await {
                     warn!(%error, "could not cache answer");
                 }
-            }
             Ok(lookup)
         })
     }

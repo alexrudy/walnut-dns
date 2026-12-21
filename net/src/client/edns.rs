@@ -85,7 +85,7 @@ where
     }
 
     fn call(&mut self, mut request: ExchangeRequest) -> Self::Future {
-        let options = request.request.options().clone();
+        let options = *request.request.options();
         if options.use_edns {
             request
                 .request
