@@ -1126,6 +1126,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn requests_are_iterative_and_name_the_zone() {
+        #[allow(clippy::type_complexity)]
         let seen: Arc<Mutex<Vec<(Option<Name>, bool, bool)>>> = Default::default();
         let log = seen.clone();
         let net = service_fn(move |request: ExchangeRequest| {

@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn bind_matches_address_family() {
-        let settings = ChannelSettings::default().with_bind_v4(Some(Ipv4Addr::LOCALHOST.into()));
+        let settings = ChannelSettings::default().with_bind_v4(Some(Ipv4Addr::LOCALHOST));
         assert_eq!(
             settings.bind_for(Ipv4Addr::new(1, 1, 1, 1).into()),
             IpAddr::from(Ipv4Addr::LOCALHOST)
