@@ -26,6 +26,7 @@ pub enum AnyPolicy {
     Hinfo,
 
     /// Refuse to answer with `NOTIMP` (RFC 8482 section 4.3).
+    #[serde(alias = "notimp")]
     NotImp,
 }
 

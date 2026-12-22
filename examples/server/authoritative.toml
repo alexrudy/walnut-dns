@@ -1,0 +1,8 @@
+# Serve the demo zone authoritatively, with no recursion: `just serve`
+#
+# Relative paths are relative to this file.
+database = "../../target/demo/zones.db"
+listen = "127.0.0.1:8053"
+
+# How to answer queries of type ANY (RFC 8482): "full", "minimal", "hinfo" or "notimp"
+any_policy = "full"
