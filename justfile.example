@@ -9,6 +9,8 @@ server      := "cargo run -q --features=cli --bin walnut-server --"
 demo-dir    := "target/demo"
 demo-db     := demo-dir / "zones.db"
 demo-cache  := demo-dir / "cache.db"
+demo-config := "examples/server"
+# These two must match the files in examples/server
 demo-port   := "8053"
 demo-metrics := "127.0.0.1:9153"
 
@@ -75,15 +77,15 @@ demo-load:
 
 # Serve the demo zone authoritatively (no recursion) on 127.0.0.1:8053
 serve: demo-load
-    {{server}} --db {{demo-db}} --port {{demo-port}}
+    {{server}} --cfg {{demo-config}}/authoritative.toml
 
 # Serve the demo zone, and resolve everything else for loopback clients. Metrics on 127.0.0.1:9153
 serve-recursive: demo-load
-    RUST_LOG=walnut_dns=debug,walnut_server=info {{server}} --db {{demo-db}} --port {{demo-port}} --recursive --cache {{demo-cache}} --metrics-addr {{demo-metrics}}
+    RUST_LOG=walnut_dns=debug,walnut_server=info {{server}} --cfg {{demo-config}}/recursive.toml
 
 # Like serve-recursive, but only 10.0.0.0/8 may recurse: loopback is refused anything not in the zone
 serve-recursive-denied: demo-load
-    {{server}} --db {{demo-db}} --port {{demo-port}} --recursive --allow-recursion 10.0.0.0/8
+    {{server}} --cfg {{demo-config}}/recursion-denied.toml
 
 # Ask the demo server: `just ask example.com. MX`
 ask name type="A":
@@ -106,8 +108,7 @@ demo:
     rm -f {{demo-db}}* {{demo-cache}}*
     target/debug/walnut zone --db {{demo-db}} load --type primary zones/example.zone example.com. >/dev/null
 
-    target/debug/walnut-server --db {{demo-db}} --port {{demo-port}} --recursive \
-        --cache {{demo-cache}} --metrics-addr {{demo-metrics}} >{{demo-dir}}/server.log 2>&1 &
+    target/debug/walnut-server --cfg {{demo-config}}/recursive.toml >{{demo-dir}}/server.log 2>&1 &
     pid=$!
     trap 'kill $pid 2>/dev/null || true' EXIT
     sleep 1

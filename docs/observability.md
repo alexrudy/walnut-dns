@@ -14,12 +14,20 @@ cases; they are not for counting.
 
 ## Running it
 
+```toml
+# walnut-server.toml
+database = "zones.db"
+metrics_address = "127.0.0.1:9153"
+
+[recursion]
 ```
-walnut-server --db zones.db --recursive --metrics-addr 127.0.0.1:9153
+
+```
+walnut-server --cfg walnut-server.toml
 curl -s http://127.0.0.1:9153/metrics
 ```
 
-`--metrics-addr` is off by default. Bind it to a private address: it exposes
+`metrics_address` is off by default. Bind it to a private address: it exposes
 traffic volumes. Embedders install any `metrics` recorder themselves and call
 `walnut_dns::telemetry::describe()` once to register help text.
 
@@ -241,7 +249,7 @@ and the stub client. For a recursor it had these problems:
 
 ## Findings from the first run
 
-Running `walnut-server --recursive` on a development machine with no IPv6
+Running `walnut-server` with recursion on a development machine with no IPv6
 route and scraping `/metrics` showed the first cold lookup of `example.com`
 taking about six seconds for four upstream queries, with three UDP timeouts and
 three TCP "no route to host" errors. The root servers' IPv6 addresses were

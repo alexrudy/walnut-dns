@@ -1,11 +1,19 @@
-use std::{net::IpAddr, path::PathBuf, sync::Arc};
+//! `walnut-server`: serve the zones in a walnut database, and optionally recurse.
+//!
+//! Everything is set in a TOML file, `walnut-server.toml` unless `--cfg` names another.
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use chateau::{server::Server, services::SharedService};
 use clap::arg;
 use tracing_subscriber::EnvFilter;
 use walnut_dns::{
     Catalog, SqliteStore,
-    authority::AnyPolicy,
     client::channel::ChannelManager,
     database::{ConnectionManager, cache::SQLiteCache, delegation::SQLiteDelegationCache},
     error::HickoryError,
@@ -13,7 +21,7 @@ use walnut_dns::{
     recursor::{maintenance::spawn_cleanup, stack::RecursiveResolverConfiguration},
     server::{
         CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
-        recursion::{RecursionConfig, RecursionGateLayer, RecursiveFallbackLayer},
+        recursion::{RecursionGateLayer, RecursiveFallbackLayer},
         stream::DnsOverStream,
         udp::{DnsOverUdp, UdpListener},
     },
@@ -21,8 +29,13 @@ use walnut_dns::{
 };
 use walnut_proto::op::Message;
 
+use crate::config::Config;
+
+#[path = "server/config.rs"]
+mod config;
+
 #[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), ()> {
+async fn main() -> ExitCode {
     // With RUST_LOG unset, a server should still say what it is doing.
     tracing_subscriber::fmt()
         .compact()
@@ -32,91 +45,40 @@ async fn main() -> Result<(), ()> {
                 .unwrap_or_else(|_| EnvFilter::new("warn,walnut_dns=info,walnut_server=info")),
         )
         .init();
-    let cmd = clap::Command::new("serve")
+
+    let args = clap::Command::new("walnut-server")
         .about("Run a DNS server")
         .arg(
-            arg!(--db <DATABASE> "Path to an SQLite Walnut-DNS Database")
-                .required(true)
-                .value_parser(clap::value_parser!(PathBuf)),
+            arg!(--cfg <PATH> "Server configuration file")
+                .value_parser(clap::value_parser!(PathBuf))
+                .default_value("walnut-server.toml"),
         )
-        .arg(
-            arg!(--port <PORT> "Port to listen on")
-                .value_parser(clap::value_parser!(u16))
-                .default_value("8053"),
-        )
-        .arg(
-            arg!(--address <ADDRESS> "Address to listen on")
-                .value_parser(clap::value_parser!(IpAddr))
-                .default_value("127.0.0.1"),
-        )
-        .arg(
-            arg!(--"any-policy" <POLICY> "How to answer queries of type ANY (RFC 8482)")
-                .value_parser(clap::builder::PossibleValuesParser::new(AnyPolicy::NAMES))
-                .default_value("full"),
-        )
-        .arg(
-            arg!(--recursive "Resolve names this server is not authoritative for, for permitted clients")
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
-            arg!(--"allow-recursion" <NETWORK> "A network whose clients may recurse, like 192.168.0.0/16. May be repeated. Default: loopback only")
-                .requires("recursive")
-                .action(clap::ArgAction::Append)
-                .value_parser(clap::value_parser!(ipnet::IpNet)),
-        )
-        .arg(
-            arg!(--"metrics-addr" <ADDRESS> "Serve Prometheus metrics on this address, like 127.0.0.1:9153. Off by default; bind it to a private address")
-                .value_parser(clap::value_parser!(std::net::SocketAddr)),
-        )
-        .arg(
-            arg!(--cache <PATH> "SQLite file for the recursive caches. Default: in memory")
-                .requires("recursive")
-                .value_parser(clap::value_parser!(PathBuf)),
-        );
+        .get_matches();
+    let path = args.get_one::<PathBuf>("cfg").expect("cfg has a default");
 
-    let args = cmd.get_matches();
-    let db = args.get_one::<PathBuf>("db").expect("db is required");
-    let address = args
-        .get_one::<IpAddr>("address")
-        .expect("address is required");
-    let port = args.get_one::<u16>("port").expect("port is required");
-
-    let any_policy: AnyPolicy = args
-        .get_one::<String>("any-policy")
-        .expect("any-policy has a default")
-        .parse()
-        .expect("any-policy was validated by clap");
-
-    let recursion = args.get_flag("recursive").then(|| {
-        let mut config = RecursionConfig::default();
-        if let Some(networks) = args.get_many::<ipnet::IpNet>("allow-recursion") {
-            config = RecursionConfig::deny_all();
-            for network in networks {
-                config = config.allow(*network);
-            }
+    match run(path).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
         }
-        config
-    });
-    let cache = args.get_one::<PathBuf>("cache");
-
-    if let Some(metrics_addr) = args.get_one::<std::net::SocketAddr>("metrics-addr") {
-        if let Err(error) = install_metrics(*metrics_addr) {
-            eprintln!("could not serve metrics on {metrics_addr}: {error}");
-            return Err(());
-        }
-        tracing::info!(address = %metrics_addr, "serving metrics");
-    }
-
-    if let Err(error) = server(*address, *port, db, any_policy, recursion, cache).await {
-        eprintln!("{error}");
-        Err(())
-    } else {
-        Ok(())
     }
 }
 
+async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(path)?;
+
+    if let Some(address) = config.metrics_address {
+        install_metrics(address)
+            .map_err(|error| format!("could not serve metrics on {address}: {error}"))?;
+        tracing::info!(%address, "serving metrics");
+    }
+
+    server(config).await
+}
+
 /// Serve Prometheus metrics, with buckets suited to what walnut-dns measures.
-fn install_metrics(address: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+fn install_metrics(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
     use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
     use walnut_dns::telemetry::{self, COUNT_BUCKETS, SECONDS_BUCKETS};
 
@@ -135,21 +97,16 @@ fn install_metrics(address: std::net::SocketAddr) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-async fn server(
-    address: IpAddr,
-    port: u16,
-    db: &PathBuf,
-    any_policy: AnyPolicy,
-    recursion: Option<RecursionConfig>,
-    cache: Option<&PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let connection = rusqlite::Connection::open(db)?;
+async fn server(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let listen = config.listen;
+    let connection = rusqlite::Connection::open(&config.database)?;
     let store = SqliteStore::new(connection.into()).await?;
-    let catalog = Catalog::new(store).with_any_policy(any_policy);
+    let catalog = Catalog::new(store).with_any_policy(config.any_policy);
 
     // Held until the server stops, so the cache cleanup runs as long as it does.
     let mut _cleanup = None;
-    let catalog_svc: SharedService<Decoded<Message>, Message, HickoryError> = match recursion {
+    let catalog_svc: SharedService<Decoded<Message>, Message, HickoryError> = match config.recursion
+    {
         None => SharedService::new(
             tower::ServiceBuilder::new()
                 .map_request(|incoming: Decoded<Message>| incoming.into_inner())
@@ -159,7 +116,9 @@ async fn server(
                 .layer(ValidateLookupLayer::new())
                 .service(CatalogService::new(catalog)),
         ),
-        Some(recursion) => {
+        Some(section) => {
+            let recursion = section.policy();
+            let cache = section.cache;
             tracing::info!(
                 allow = ?recursion.allow.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
                 allow_unknown_peer = recursion.allow_unknown_peer,
@@ -202,8 +161,8 @@ async fn server(
     };
 
     // Bind both before serving, so a conflict on either fails startup.
-    let udp_socket = tokio::net::UdpSocket::bind((address, port)).await?;
-    let tcp_listener = tokio::net::TcpListener::bind((address, port)).await?;
+    let udp_socket = tokio::net::UdpSocket::bind(listen).await?;
+    let tcp_listener = tokio::net::TcpListener::bind(listen).await?;
 
     let udp = Server::builder()
         .with_shared_service(catalog_svc.clone())
@@ -224,7 +183,7 @@ async fn server(
             let _ = tokio::signal::ctrl_c().await;
         });
 
-    println!("Server started on {address}:{port} (udp, tcp)");
+    println!("Server started on {listen} (udp, tcp)");
     tokio::try_join!(
         async { udp.await.map_err(Box::<dyn std::error::Error>::from) },
         async { tcp.await.map_err(Box::<dyn std::error::Error>::from) },

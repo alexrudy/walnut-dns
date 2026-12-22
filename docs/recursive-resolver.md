@@ -321,8 +321,8 @@ served, everything else is REFUSED, exactly as a server without a recursor.
 
 `RecursiveResolverConfiguration::build` (`recursor/stack.rs`) assembles the
 resolver stack (coalesce, answer cache, depth limit, CNAME, recursor, and the
-wire stack under it) and returns a `StackHandle`. `walnut-server --recursive
-[--allow-recursion NET]... [--cache PATH]` uses it.
+wire stack under it) and returns a `StackHandle`. `walnut-server` uses it when
+its configuration file has a `[recursion]` table.
 
 On the wire the server and the recursor negotiate EDNS independently:
 `services::edns` answers the client with the server's own limits, and the
@@ -460,7 +460,7 @@ is: algorithm inside `Recursor`; everything it *calls* and everything that
    - `QueryLookup::ttl` no longer panics on an already-expired lookup (an empty
      NODATA with no SOA has a zero TTL and arrives "expired").
 6. ~~Server wiring (RD/RA, ACL).~~ (done: `server/recursion.rs`,
-   `recursor/stack.rs`, and `walnut-server --recursive`.)
+   `recursor/stack.rs`, and `walnut-server` with `[recursion]`.)
    - The recursor charges the shared query budget for each upstream query
      itself, so the assembled stack has no `QueryCountLimit` layer. The
      layers remain available for hand-built stacks.
