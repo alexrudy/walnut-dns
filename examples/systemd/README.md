@@ -128,6 +128,21 @@ The Unix socket trusts whoever can open it, so keep its group to the proxy. To u
 TCP instead, set `ListenStream=127.0.0.1:8453` and list the proxy in
 `trusted_proxies`. Note that listing loopback trusts every program on the host.
 
+## Limits
+
+`[limits]` in `server.toml` bounds what clients can use. A client is an IPv4
+address or an IPv6 /64; for DoH, the address the proxy forwards.
+
+| Setting | When reached |
+|---|---|
+| `queries_per_second`, `burst` | UDP: mostly no answer, sometimes a truncated one so the client retries over TCP. TCP and DoT: REFUSED. DoH: HTTP 429 |
+| `connections`, `connections_per_client` | The new connection is closed |
+| `pipelined_queries` (default 100) | No more is read from that TCP or DoT connection until an answer is ready |
+| `recursions` | SERVFAIL, including for answers which are cached |
+
+DoH requests from clients the proxy does not identify share one rate allowance.
+If every DoH client gets 429, check that the proxy sends `X-Forwarded-For`.
+
 ## Sockets
 
 systemd binds port 53 and passes the sockets to the server, so the server needs no

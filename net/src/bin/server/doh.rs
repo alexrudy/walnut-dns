@@ -30,6 +30,8 @@ use walnut_dns::{
 };
 use walnut_proto::op::Message;
 
+use crate::limits::{ConnectionPermit, Limits};
+
 /// How long requests in progress have to finish when the server stops.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
@@ -64,6 +66,7 @@ pub(crate) struct Settings {
     pub(crate) path: String,
     pub(crate) trusted_proxies: Vec<IpNet>,
     pub(crate) idle_timeout: Duration,
+    pub(crate) limits: Arc<Limits>,
 }
 
 impl Settings {
@@ -121,6 +124,9 @@ where
     }
 
     let client = settings.client(peer, request.headers());
+    if !settings.limits.allow_query(client, "https") {
+        return status(StatusCode::TOO_MANY_REQUESTS);
+    }
     // Read the body here, with a time limit which does not cover resolving.
     let (mut parts, body) = request.into_parts();
     let body = Limited::new(body, MAX_MESSAGE_SIZE).collect();
@@ -215,6 +221,12 @@ async fn connection<IO, S>(
     let _ = tokio::time::timeout(grace, serving).await;
 }
 
+/// Run a connection, keeping its place within the limits until it ends.
+async fn holding(permit: ConnectionPermit, connection: impl Future<Output = ()>) {
+    connection.await;
+    drop(permit);
+}
+
 /// Accept connections until `shutdown` resolves, then wait for them to finish.
 pub(crate) async fn serve<S>(
     listener: DohListener,
@@ -251,23 +263,31 @@ where
             match &listener {
                 Listener::Tcp(listener) => {
                     let (stream, peer) = listener.accept().await?;
-                    connections.spawn(connection(
-                        stream,
-                        Some(peer.ip()),
-                        dns.clone(),
-                        settings.clone(),
-                        stopped.clone(),
+                    // A trusted proxy stands for many clients.
+                    let client = Some(peer.ip()).filter(|ip| !settings.trusts(*ip));
+                    let Some(permit) = settings.limits.connect(client, "https") else {
+                        return Ok(());
+                    };
+                    connections.spawn(holding(
+                        permit,
+                        connection(
+                            stream,
+                            Some(peer.ip()),
+                            dns.clone(),
+                            settings.clone(),
+                            stopped.clone(),
+                        ),
                     ));
                 }
                 #[cfg(unix)]
                 Listener::Unix(listener) => {
                     let (stream, _) = listener.accept().await?;
-                    connections.spawn(connection(
-                        stream,
-                        None,
-                        dns.clone(),
-                        settings.clone(),
-                        stopped.clone(),
+                    let Some(permit) = settings.limits.connect(None, "https") else {
+                        return Ok(());
+                    };
+                    connections.spawn(holding(
+                        permit,
+                        connection(stream, None, dns.clone(), settings.clone(), stopped.clone()),
                     ));
                 }
             }
@@ -302,6 +322,7 @@ mod tests {
             path: "/dns-query".into(),
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
             idle_timeout: Duration::from_secs(10),
+            limits: Limits::new(&Default::default()),
         };
         let mut headers = http::HeaderMap::new();
         for value in forwarded {

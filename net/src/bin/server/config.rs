@@ -2,6 +2,7 @@
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -43,6 +44,38 @@ pub(crate) struct Config {
     /// Serve DNS over plain HTTP, for a reverse proxy which does the TLS.
     /// Off without this table.
     pub(crate) doh: Option<DohSection>,
+
+    /// What clients may use. Nothing is limited unless set.
+    #[serde(default)]
+    pub(crate) limits: LimitsSection,
+}
+
+/// The `[limits]` table. Each limit is off unless set, but for `pipelined_queries`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct LimitsSection {
+    /// TCP, DoT and DoH connections open at once, all together.
+    pub(crate) connections: Option<NonZeroUsize>,
+
+    /// Connections open at once from one client. Not applied to trusted proxies.
+    pub(crate) connections_per_client: Option<NonZeroUsize>,
+
+    /// Queries one TCP or DoT connection may have waiting for answers before no
+    /// more are read from it. 100 if not set.
+    pub(crate) pipelined_queries: Option<NonZeroUsize>,
+
+    /// Recursive lookups running at once.
+    pub(crate) recursions: Option<NonZeroUsize>,
+
+    /// The sustained rate of queries from one client.
+    pub(crate) queries_per_second: Option<NonZeroU32>,
+
+    /// How many queries a client may make at once, before the rate applies.
+    /// The same as `queries_per_second` if not set.
+    pub(crate) burst: Option<NonZeroU32>,
+
+    /// Clients which the per-client limits do not apply to.
+    pub(crate) exempt: Vec<IpNet>,
 }
 
 /// The `[doh]` table.
@@ -161,6 +194,9 @@ impl Config {
         {
             return Err(serde::de::Error::custom("the doh path must start with `/`"));
         }
+        if config.limits.burst.is_some() && config.limits.queries_per_second.is_none() {
+            return Err(serde::de::Error::custom("burst needs queries_per_second"));
+        }
         if let Some(dot) = config.dot.as_mut() {
             dot.certificate = directory.join(&dot.certificate);
             dot.key = directory.join(&dot.key);
@@ -256,6 +292,19 @@ mod tests {
         assert_eq!(doh.path, "/dns-query");
         assert!(doh.listen.is_none() && doh.trusted_proxies.is_empty());
         assert!(parse("database = \"a\"\n[doh]\npath = \"q\"").is_err());
+    }
+
+    #[test]
+    fn limits_configuration() {
+        let config =
+            parse("database = \"a\"\n[limits]\nrecursions = 5\nburst = 2\nqueries_per_second = 1")
+                .unwrap();
+        assert_eq!(config.limits.recursions, NonZeroUsize::new(5));
+        assert!(config.limits.connections.is_none());
+        assert!(config.limits.pipelined_queries.is_none());
+        assert!(parse("database = \"a\"\n[limits]\npipelined_queries = 0").is_err());
+        assert!(parse("database = \"a\"\n[limits]\nburst = 2").is_err());
+        assert!(parse("database = \"a\"\n[limits]\nconnections = 0").is_err());
     }
 
     #[test]

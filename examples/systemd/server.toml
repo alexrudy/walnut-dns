@@ -33,3 +33,16 @@ idle_timeout = "10s"
 # Over a TCP socket, only these may say who a client is (with X-Forwarded-For).
 # The Unix socket in walnut-dns-doh.socket is trusted without being listed.
 # trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+# What clients may use. Each limit is off unless set. These are starting points:
+# watch walnut_server_limited_total and adjust.
+[limits]
+connections = 1000
+connections_per_client = 20
+# Unanswered queries on one TCP or DoT connection. 100 if not set.
+pipelined_queries = 100
+recursions = 500
+queries_per_second = 50
+burst = 200
+# Not held to the per-client limits.
+exempt = ["127.0.0.0/8", "::1/128"]

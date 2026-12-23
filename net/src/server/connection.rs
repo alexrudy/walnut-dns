@@ -1,6 +1,7 @@
 //! TCP Protocol for DNS
 
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -172,6 +173,11 @@ where
     }
 }
 
+/// The most queries one stream may have waiting for answers before no more are read
+/// from it, unless set otherwise. UDP is not limited here, as every client shares
+/// the one socket.
+const DEFAULT_MAX_PIPELINED: usize = 100;
+
 struct IdleTimer {
     timeout: Duration,
     sleep: Pin<Box<Sleep>>,
@@ -196,6 +202,8 @@ where
     progressed: bool,
     /// The client is not taking responses as fast as they are ready.
     write_blocked: bool,
+    /// Stop reading while this many queries are being worked on.
+    max_tasks: usize,
 }
 
 impl<S, F> DnsConnection<S, F>
@@ -212,7 +220,15 @@ where
             idle: None,
             progressed: false,
             write_blocked: false,
+            max_tasks: usize::MAX,
         }
+    }
+
+    /// Read no more queries while `limit` of them are waiting for answers, rather
+    /// than the default of 100 for a stream.
+    pub fn with_max_pipelined(mut self, limit: NonZeroUsize) -> Self {
+        self.max_tasks = limit.get();
+        self
     }
 
     /// Close the connection once it has been idle for `timeout`. For streams only,
@@ -239,10 +255,12 @@ where
     /// Creates a new `DnsFramedStream` without an address, meaning that
     /// no address validation is performed on send.
     pub fn streamed_unprotected(service: S, stream: IO, protocol: Protocol) -> Self {
-        Self::new(
+        let mut connection = Self::new(
             service,
             DnsFramedStream::new_without_address(stream, protocol),
-        )
+        );
+        connection.max_tasks = DEFAULT_MAX_PIPELINED;
+        connection
     }
 }
 
@@ -255,7 +273,9 @@ where
     /// Creates a new `DnsFramedStream` with an address, meaning that
     /// address validation is performed on send.
     pub fn streamed(service: S, stream: IO, protocol: Protocol) -> Self {
-        Self::new(service, DnsFramedStream::new(stream, protocol))
+        let mut connection = Self::new(service, DnsFramedStream::new(stream, protocol));
+        connection.max_tasks = DEFAULT_MAX_PIPELINED;
+        connection
     }
 }
 
@@ -477,6 +497,10 @@ where
 
             // Read and start new tasks only if we are still running.
             if !self.cancelled {
+                if self.tasks.len() >= self.max_tasks {
+                    // A finished task will wake the connection.
+                    return self.poll_flush(cx);
+                }
                 match self.as_mut().poll_read(cx) {
                     Poll::Ready(Ok(ReadAction::Terminated)) => {
                         trace!("Read terminated: cancel");
@@ -484,40 +508,43 @@ where
                         *this.cancelled = true;
                     }
 
-                    // Since we just spawned a task, poll_write probably won't succeed,
-                    // but it will register a wakeup when the taks completes.
+                    // Go around again: to write what is ready, and to read more while
+                    // this query is worked on. Not while the client is not reading,
+                    // or answers would pile up.
                     Poll::Ready(Ok(ReadAction::Spawned)) => {
-                        if let Err(error) = ready!(self.as_mut().poll_write(cx)) {
+                        if let Poll::Ready(Err(error)) = self.as_mut().poll_write(cx) {
                             debug!(%error, "write error");
                             return Err(error).into();
+                        }
+                        if self.write_blocked {
+                            return Poll::Pending;
                         }
                     }
                     Poll::Ready(Err(error)) => {
                         debug!(%error, "read error");
                         return Err(error).into();
                     }
-                    Poll::Pending if self.tasks.is_empty() => {
-                        // No more tasks to poll, but there might be data sitting
-                        // in the outbound buffer.
-                        ready!(self.as_mut().project().codec.poll_flush(cx)).inspect_err(
-                            |error| {
-                                debug!(%error, "flush error");
-                            },
-                        )?;
-                        return Poll::Pending;
-                    }
-                    Poll::Pending => {
-                        return Poll::Pending;
-                    }
+                    // Nothing to read. There might be answers sitting in the
+                    // outbound buffer, with or without tasks still running.
+                    Poll::Pending => return self.poll_flush(cx),
                 }
             } else if self.tasks.is_empty() {
                 // Cancelled, flush and close writer.
                 return self.as_mut().poll_shutdown(cx);
             } else {
                 // Tasks are still running.
-                return Poll::Pending;
+                return self.poll_flush(cx);
             }
         }
+    }
+
+    /// Send what has been written. Never ready, unless that fails.
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), HickoryError>> {
+        if let Err(error) = ready!(self.project().codec.poll_flush(cx)) {
+            debug!(%error, "flush error");
+            return Poll::Ready(Err(error.into()));
+        }
+        Poll::Pending
     }
 }
 
@@ -591,6 +618,68 @@ mod tests {
         let finished = tokio::time::timeout(limit, connection).await;
         finished.expect("connection was not closed").unwrap().ok();
         start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_query_does_not_hold_up_the_next() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let service = tower::service_fn(|request: Decoded<Message>| {
+            Box::pin(async move {
+                let message = request.into_inner();
+                if message.metadata.id == 1 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Ok::<_, HickoryError>(message)
+            })
+        });
+        tokio::spawn(DnsConnection::streamed_unprotected(
+            service,
+            server,
+            Protocol::Tcp,
+        ));
+
+        let start = Instant::now();
+        let mut answered = Vec::new();
+        for id in [1, 2] {
+            let mut query = query();
+            query[3] = id;
+            client.write_all(&query).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..2 {
+            let length = client.read_u16().await.unwrap();
+            let mut response = vec![0; length.into()];
+            client.read_exact(&mut response).await.unwrap();
+            answered.push((response[1], start.elapsed().as_secs()));
+        }
+        assert_eq!(answered, [(2, 0), (1, 5)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_more_is_read_than_may_be_pipelined() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let service = tower::service_fn(|request: Decoded<Message>| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<_, HickoryError>(request.into_inner())
+            })
+        });
+        let connection = DnsConnection::streamed_unprotected(service, server, Protocol::Tcp)
+            .with_max_pipelined(NonZeroUsize::MIN);
+        tokio::spawn(connection);
+
+        let start = Instant::now();
+        client.write_all(&query()).await.unwrap();
+        client.write_all(&query()).await.unwrap();
+        let mut answered = Vec::new();
+        for _ in 0..2 {
+            let length = client.read_u16().await.unwrap();
+            let mut response = vec![0; length.into()];
+            client.read_exact(&mut response).await.unwrap();
+            answered.push(start.elapsed().as_secs());
+        }
+        // The second is not started until the first is done.
+        assert_eq!(answered, [5, 10]);
     }
 
     #[tokio::test(start_paused = true)]

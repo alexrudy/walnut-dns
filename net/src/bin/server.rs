@@ -11,6 +11,7 @@ use std::{
     pin::Pin,
     process::ExitCode,
     sync::Arc,
+    time::Duration,
 };
 
 use chateau::{server::Server, services::SharedService};
@@ -38,12 +39,18 @@ type BoxError = Box<dyn std::error::Error>;
 type DnsService = SharedService<Decoded<Message>, Message, HickoryError>;
 type ServerFuture = Pin<Box<dyn Future<Output = Result<(), BoxError>>>>;
 
-use crate::{config::Config, sockets::Sockets};
+use crate::{
+    config::{Config, LimitsSection},
+    limits::{LimitedAcceptor, Limits, OverLimit, RateLimit, RecursionLimit},
+    sockets::Sockets,
+};
 
 #[path = "server/config.rs"]
 mod config;
 #[path = "server/doh.rs"]
 mod doh;
+#[path = "server/limits.rs"]
+mod limits;
 #[path = "server/sockets.rs"]
 mod sockets;
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
@@ -100,6 +107,19 @@ async fn run(
     }
 
     server(config, inherited).await
+}
+
+/// Apply what the configuration says about each TCP or DoT connection.
+fn stream_protocol<IO>(
+    protocol: DnsOverStream<IO>,
+    limits: &LimitsSection,
+    idle_timeout: Duration,
+) -> DnsOverStream<IO> {
+    let protocol = protocol.with_idle_timeout(idle_timeout);
+    match limits.pipelined_queries {
+        Some(limit) => protocol.with_max_pipelined(limit),
+        None => protocol,
+    }
 }
 
 /// Serve Prometheus metrics, with buckets suited to what walnut-dns measures.
@@ -162,6 +182,9 @@ async fn server(
 
     // Held until the server stops, so the cache cleanup runs as long as it does.
     let mut _cleanup = None;
+    let limits = Limits::new(&config.limits);
+    tokio::spawn(limits.clone().forget_idle_clients());
+
     // DoH has its own, as a client the proxy does not name must never recurse.
     let (catalog_svc, doh_svc): (DnsService, DnsService) = match config.recursion {
         None => {
@@ -213,7 +236,10 @@ async fn server(
                     .layer(EdnsLayer::new())
                     .layer(ValidateRequestLayer::new())
                     .layer(ValidateLookupLayer::new())
-                    .layer(RecursiveFallbackLayer::new(resolver, recursion.timeout))
+                    .layer(RecursiveFallbackLayer::new(
+                        RecursionLimit::new(resolver, config.limits.recursions.map(Into::into)),
+                        recursion.timeout,
+                    ))
                     .service(CatalogService::new(catalog)),
             );
             let gate = |policy: RecursionConfig| {
@@ -274,10 +300,13 @@ async fn server(
     let mut servers: Vec<ServerFuture> = Vec::new();
     let mut listening = Vec::new();
 
+    let limited =
+        |over| SharedService::new(RateLimit::new(catalog_svc.clone(), limits.clone(), over));
+
     for socket in sockets.udp {
         listening.push(format!("{} (udp)", socket.local_addr()?));
         let udp = Server::builder()
-            .with_shared_service(catalog_svc.clone())
+            .with_shared_service(limited(OverLimit::Udp))
             .with_acceptor(UdpListener::new(
                 tokio::net::UdpSocket::from_std(socket)?.into(),
             ))
@@ -293,9 +322,17 @@ async fn server(
     for listener in sockets.tcp {
         listening.push(format!("{} (tcp)", listener.local_addr()?));
         let tcp = Server::builder()
-            .with_shared_service(catalog_svc.clone())
-            .with_acceptor(tokio::net::TcpListener::from_std(listener)?)
-            .with_protocol(DnsOverStream::tcp().with_idle_timeout(config.idle_timeout))
+            .with_shared_service(limited(OverLimit::Refuse("tcp")))
+            .with_acceptor(LimitedAcceptor::new(
+                tokio::net::TcpListener::from_std(listener)?,
+                limits.clone(),
+                "tcp",
+            ))
+            .with_protocol(stream_protocol(
+                DnsOverStream::tcp(),
+                &config.limits,
+                config.idle_timeout,
+            ))
             .with_tokio()
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
@@ -311,12 +348,20 @@ async fn server(
                 listening.push(format!("{} (dot)", listener.local_addr()?));
                 let acceptor = chateau::server::conn::tls::TlsAcceptor::new(
                     tls_config.clone(),
-                    tokio::net::TcpListener::from_std(listener)?,
+                    LimitedAcceptor::new(
+                        tokio::net::TcpListener::from_std(listener)?,
+                        limits.clone(),
+                        "tls",
+                    ),
                 );
                 let server = Server::builder()
-                    .with_shared_service(catalog_svc.clone())
+                    .with_shared_service(limited(OverLimit::Refuse("tls")))
                     .with_acceptor(acceptor)
-                    .with_protocol(DnsOverStream::tls().with_idle_timeout(config.idle_timeout))
+                    .with_protocol(stream_protocol(
+                        DnsOverStream::tls(),
+                        &config.limits,
+                        config.idle_timeout,
+                    ))
                     .with_tokio()
                     .with_graceful_shutdown(async {
                         let _ = tokio::signal::ctrl_c().await;
@@ -335,6 +380,7 @@ async fn server(
             path: section.path,
             trusted_proxies: section.trusted_proxies,
             idle_timeout: config.idle_timeout,
+            limits: limits.clone(),
         });
         for listener in sockets.doh {
             listening.push(format!("{} (doh)", listener.describe()?));
