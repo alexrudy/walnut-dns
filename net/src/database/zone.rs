@@ -123,6 +123,50 @@ impl<'c> ZonePersistence<'c> {
         Ok(n)
     }
 
+    /// Replace every zone called `name` with `zones`.
+    ///
+    /// A zone which is in both keeps its row, so rows which reference it survive. Only the
+    /// zones which are not in `zones` are deleted. Zones are found again in the order given.
+    #[tracing::instrument(skip_all, fields(zone=%name), level = "trace")]
+    pub fn replace(&self, name: &Name, zones: &[&Zone]) -> rusqlite::Result<usize> {
+        for id in self.ids(name)? {
+            if !zones.iter().any(|zone| zone.id() == id) {
+                self.delete(id)?;
+            }
+        }
+
+        // Zones with the same name are read in rowid order. Moving a row does not delete
+        // it, and references are by `id`.
+        let mut reorder = self.connection.prepare(&format!(
+            "UPDATE {table} SET rowid = (SELECT max(rowid) + 1 FROM {table}) WHERE id = :id",
+            table = Self::TABLE.table
+        ))?;
+
+        let mut n = 0;
+        for zone in zones {
+            n += self.upsert(zone)?;
+            // `upsert` leaves stored records alone when the zone has none.
+            if zone.is_empty() {
+                RecordPersistence::new(self.connection).delete_records_for_zone(zone)?;
+            }
+            reorder.execute(named_params! { ":id": zone.id() })?;
+        }
+        Ok(n)
+    }
+
+    /// The IDs of the zones called exactly `name`, in the order they are served.
+    pub fn ids(&self, name: &Name) -> rusqlite::Result<Vec<ZoneID>> {
+        let mut stmt = self.connection.prepare(&format!(
+            "SELECT id FROM {} WHERE lower(name) = lower(:name) ORDER BY rowid",
+            Self::TABLE.table
+        ))?;
+        stmt.query_map(
+            named_params! { ":name": SqlName::from(name.clone()) },
+            |row| row.get("id"),
+        )?
+        .collect()
+    }
+
     /// Delete a zone by ID
     #[tracing::instrument(skip_all, fields(zone=%id), level = "trace")]
     pub fn delete(&self, id: ZoneID) -> rusqlite::Result<usize> {

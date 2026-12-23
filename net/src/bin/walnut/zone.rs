@@ -7,7 +7,7 @@ use clap::{ArgGroup, arg};
 use walnut_dns::{
     SqliteStore, ZoneInfo,
     authority::Records,
-    catalog::{CatalogManager as _, CatalogStore as _},
+    catalog::CatalogStore as _,
     client::channel::{ChannelManager, ChannelSettings},
     client::nameserver::{Nameserver, NameserverConfig, TransportConfig},
     notify::{NotifyConfig, NotifyManager},
@@ -227,8 +227,9 @@ fn load_zone_to_db(
 
         let mut zone = Zone::read_from_file(origin.clone(), zone_file, zone_type)?;
         zone.meta.status = ZoneStatus::Active;
-        catalog.insert(&zone).await?;
-        println!("Zone '{}' loaded successfully", zone.name());
+        let name = zone.name().clone();
+        catalog.load(zone).await?;
+        println!("Zone '{}' loaded successfully", name);
         Ok(())
     })
 }

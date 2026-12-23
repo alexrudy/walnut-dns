@@ -1,6 +1,6 @@
 # DNSSEC plan: authoritative, pre-signed zones
 
-Status: proposed. Nothing in this document is implemented yet.
+Status: Phase 0 is implemented. Phases 1 to 5 are proposed.
 
 ## Scope
 
@@ -36,24 +36,10 @@ from (see [Key storage](#key-storage)).
 ## Current state
 
 Verified by reading the code. The first point was also checked with a compile
-probe, and the persistence and zone replacement points with a temporary test.
+probe.
 
 - **A signed zone cannot be served from `DnsSecZone`.** `DnsSecZone<Zone>` does not
   implement `Records`, so it is not `Lookup`, and cannot be used in a `Catalog`.
-- **SQLite does not round-trip signatures.** RRSIGs are written as ordinary records,
-  and loading does not attach them to the RRset they cover:
-  - They come back as a separate `RRSIG` RRset at each name, so a DO query for an
-    `A` record returns no signature.
-  - The RRSIG at a CNAME is dropped, because the CNAME exclusivity check in
-    `Zone::upsert` rejects it.
-  - Re-signing a loaded zone keeps the old signatures and signs the `RRSIG` RRset
-    itself. In the test the apex went from 4 RRSIG records to 9.
-- **Replacing a zone deletes anything that references it.** `CatalogStore::upsert`
-  deletes the zone row by name and reinserts it, so `ON DELETE CASCADE` rows are
-  removed even when the zone ID is unchanged.
-- **`walnut zone load` does not replace a zone.** Each load creates a new zone ID and
-  calls `CatalogManager::insert`, so loading twice should leave two zones with the
-  same name.
 - **`DnsSecStore` never signs.** It attaches keys on `find` and writes plain
   `Zone`s back. Nothing outside `database/dnssec.rs` uses it, and no binary has any
   DNSSEC option.
@@ -186,7 +172,11 @@ both sign, so both need access to it.
 
 Sizes are relative: S (a day or less), M (a few days), L (a week or more).
 
-### Phase 0 - Persistence and zone identity (M)
+### Phase 0 - Persistence and zone identity (M) - done
+
+RRSIGs are attached to the RRset they cover (`Zone::attach_rrsig`), replacing a zone
+keeps its row (`ZonePersistence::replace`), and `walnut zone load` reuses the ID of the
+zone it replaces (`SqliteStore::load`).
 
 Files: `net/src/database/{mod,zone,record}.rs`, `net/src/bin/walnut/zone.rs`,
 `proto/src/rr/zone.rs`.
@@ -339,7 +329,7 @@ answers `NOTIMP` for UPDATE, so nothing is exposed today.
   truncation are already in place; ECDSA P-256 keeps signatures small.
 - **Existing zones** with no DNSSEC columns/rows must keep working: the migration is
   additive and `zone_dnssec` defaults to disabled. Databases where a zone was loaded
-  twice already hold duplicate zone rows.
+  twice before Phase 0 hold duplicate zone rows until it is loaded again.
 - **Behavioural change risk:** `authority_records()` keeps more record types once DO is
   set; check cache and client code paths that use `QueryLookup`.
 

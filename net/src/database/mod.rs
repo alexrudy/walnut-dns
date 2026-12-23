@@ -345,6 +345,31 @@ impl SqliteStore {
     pub async fn connection(&self) -> Result<Connection<'_>, CatalogError> {
         self.manager.get().await.map_err(Into::into)
     }
+
+    /// Store `zone` as the only zone of its name.
+    ///
+    /// If a zone of that name is already stored, `zone` takes over its ID, so that anything
+    /// which references the stored zone still applies. Returns the ID used.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the zone cannot be stored.
+    #[tracing::instrument(skip_all, fields(zone=%zone.name()), level = "debug")]
+    pub async fn load(&self, mut zone: Zone) -> Result<ZoneID, CatalogError> {
+        let mut conn = self.manager.get().await?;
+        crate::block_in_place(|| {
+            // Take the write lock before reading, so that two loads cannot both insert.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let zx = ZonePersistence::new(&tx);
+            let name = zone.name().clone();
+            if let Some(&id) = zx.ids(&name)?.first() {
+                zone.meta.id = id;
+            }
+            zx.replace(&name, &[&zone])?;
+            tx.commit()?;
+            Ok(zone.id())
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -371,13 +396,7 @@ impl CatalogStore<Zone> for SqliteStore {
         crate::block_in_place(|| {
             let tx = conn.transaction()?;
             let zx = ZonePersistence::active(&tx);
-
-            // First clear existing name
-            zx.clear(&name)?;
-            let mut n = 0;
-            for zone in zones {
-                n += zx.upsert(zone)?;
-            }
+            let n = zx.replace(&name, zones)?;
             tx.commit()?;
             tracing::debug!("upsert {n} zones");
             Ok(())
