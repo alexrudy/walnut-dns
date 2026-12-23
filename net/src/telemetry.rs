@@ -106,6 +106,9 @@ pub const RECURSION_REQUESTS: &str = "walnut_recursion_requests_total";
 /// What the recursive fallback did. Label `result`: `local`, `recursed`,
 /// `refused`, `error`.
 pub const RECURSIVE_FALLBACK: &str = "walnut_recursive_fallback_total";
+/// Things a server limit turned away. Labels `limit` (`rate`, `recursions`,
+/// `connections`, `connections_per_client`) and `transport`.
+pub const SERVER_LIMITED: &str = "walnut_server_limited_total";
 
 /// The label for a transport.
 pub(crate) fn transport(protocol: Protocol) -> &'static str {
@@ -155,6 +158,7 @@ pub const COUNT_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32
 /// Register help text and units with the installed recorder. Call once, after
 /// installing it.
 pub fn describe() {
+    describe_counter!(SERVER_LIMITED, "Turned away by a server limit");
     describe_counter!(RESOLUTIONS, "Completed recursive resolutions, by result");
     describe_counter!(RESOLUTION_FAILURES, "Failed resolutions, by reason");
     describe_histogram!(

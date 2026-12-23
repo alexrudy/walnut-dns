@@ -48,6 +48,7 @@ zeroize = { workspace = true, optional = true }
 walnut-proto.path = "../proto"
 listenfd = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true, features = ["http1", "http2", "server", "server-auto", "tokio"] }
+governor = { workspace = true, optional = true }
 
 [dependencies.uuid]
 workspace = true
@@ -115,7 +116,7 @@ h2-ring = ["h2"]
 h2-aws-lc = ["h2"]
 pool = ["dep:bb8"]
 bundled = ["rusqlite/bundled"]
-cli = ["dep:metrics-exporter-prometheus", "dep:clap", "dep:listenfd", "http", "dep:hyper", "hyper/server", "dep:hyper-util", "tokio/sync", "dep:toml_edit", "dep:tracing-subscriber", "tokio/signal", "tokio/fs", "tokio/macros"]
+cli = ["dep:metrics-exporter-prometheus", "dep:clap", "dep:listenfd", "dep:governor", "tower/limit", "tower/load-shed", "http", "dep:hyper", "hyper/server", "dep:hyper-util", "tokio/sync", "dep:toml_edit", "dep:tracing-subscriber", "tokio/signal", "tokio/fs", "tokio/macros"]
 __dnssec = ["walnut-proto/__dnssec", "dep:rustls-pki-types", "dep:zeroize"]
 dnssec-aws-lc-rs = ["walnut-proto/dnssec-aws-lc-rs", "__dnssec"]
 dnssec-ring = ["walnut-proto/dnssec-ring", "__dnssec"]
