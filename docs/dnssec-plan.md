@@ -1,0 +1,358 @@
+# DNSSEC plan: authoritative, pre-signed zones
+
+Status: proposed. Nothing in this document is implemented yet.
+
+## Scope
+
+**In scope:** walnut-dns acts as an authoritative server for DNSSEC-signed zones.
+Zones are signed when they are written, the signed data is stored in SQLite
+alongside the ordinary records, and the server serves it from there.
+
+**Out of scope (for now):**
+
+- Validation: the resolver, recursor and client checking *other* zones' signatures.
+  (`lookup_response` has a `TODO: Validate DNSSEC here`; that is a separate track.)
+- Online (query-time) signing.
+- DNS UPDATE for signed zones (see [Dynamic update](#dynamic-update)).
+- RFC 5011 trust-anchor management, automated DS publication to a parent.
+
+## Decisions
+
+| Question | Decision |
+|---|---|
+| Scope | Authoritative signing only |
+| Signing model | Pre-signed: sign on write, store RRSIG/NSEC/NSEC3 as data |
+| Default algorithm | ECDSA P-256 / SHA-256 (algorithm 13) |
+| Default key layout | One combined signing key (CSK); KSK/ZSK split as an option |
+| Denial of existence | NSEC by default; NSEC3 also supported |
+| Private key storage | In the database, encrypted at rest (see [Key storage](#key-storage)) |
+
+A CSK is BIND's default policy with ECDSA P-256, and has only one rollover
+procedure to build and operate.
+
+Open decision: where the master key that encrypts the stored private keys comes
+from (see [Key storage](#key-storage)).
+
+## Current state
+
+Verified by reading the code. The first point was also checked with a compile
+probe, and the persistence and zone replacement points with a temporary test.
+
+- **A signed zone cannot be served from `DnsSecZone`.** `DnsSecZone<Zone>` does not
+  implement `Records`, so it is not `Lookup`, and cannot be used in a `Catalog`.
+- **SQLite does not round-trip signatures.** RRSIGs are written as ordinary records,
+  and loading does not attach them to the RRset they cover:
+  - They come back as a separate `RRSIG` RRset at each name, so a DO query for an
+    `A` record returns no signature.
+  - The RRSIG at a CNAME is dropped, because the CNAME exclusivity check in
+    `Zone::upsert` rejects it.
+  - Re-signing a loaded zone keeps the old signatures and signs the `RRSIG` RRset
+    itself. In the test the apex went from 4 RRSIG records to 9.
+- **Replacing a zone deletes anything that references it.** `CatalogStore::upsert`
+  deletes the zone row by name and reinserts it, so `ON DELETE CASCADE` rows are
+  removed even when the zone ID is unchanged.
+- **`walnut zone load` does not replace a zone.** Each load creates a new zone ID and
+  calls `CatalogManager::insert`, so loading twice should leave two zones with the
+  same name.
+- **`DnsSecStore` never signs.** It attaches keys on `find` and writes plain
+  `Zone`s back. Nothing outside `database/dnssec.rs` uses it, and no binary has any
+  DNSSEC option.
+- **Signing in memory works, with the faults below.** `DnsSecZone::secure_zone()`
+  signs a zone and builds NSEC/NSEC3.
+- **No proofs on the wire.** `lookup_response` has `nsecs = None`;
+  `get_nsec_records`/`get_nsec3_records` are never called outside the dnssec
+  module; `QueryLookup::authority_records()` drops everything but SOA/NS/DS.
+- **Signing is not cut-aware.** `sign_zone` signs every RRset, including the NS set
+  at a delegation and glue, which RFC 4035 section 2.2 forbids. Glue also gets NSEC
+  records.
+- **Every key is a KSK.** `DNSKEY::from_key` sets both the zone-key and
+  secure-entry-point flags (flags 257), and every key signs everything.
+- **`DnsKey` conflates TTL and signature validity.** `DnsKey::build` passes its
+  `ttl` to `DnssecSigner::new` as `sig_duration`.
+- **Signatures are not back-dated and never re-signed.** Inception is `now`; nothing
+  re-signs before expiry.
+- **`DnsSecZone::update` leaves memory stale.** It applies updates to a clone. The
+  clone shares the journal, so changes can be persisted while the in-memory zone
+  stays old.
+- **Wildcard answers are unsigned.** `RecordSet::with_name` clears RRSIGs.
+- **Referrals carry no DS / no-DS proof.**
+- **AXFR omits attached RRSIGs when DO is not set** (its iterator filters on
+  `dnssec_ok`). NSEC records are separate RRsets and are not filtered.
+- **The additional section includes RRSIGs without DO.** `lookup_response` builds it
+  with `rr_set.iter()`.
+
+## Architecture
+
+```
+          write path (offline)                         read path (query time)
+  ┌──────────────────────────────┐             ┌──────────────────────────────────┐
+  │ zone load / admin API / CLI  │             │ Catalog -> LookupZone (any Zone) │
+  │            │                 │             │   - answers (RRSIGs if DO)       │
+  │            ▼                 │             │   - proofs selected from STORED  │
+  │  ZoneSigner::sign(zone)      │   SQLite    │     NSEC/NSEC3 records           │
+  │   - load keys (decrypt)      │ ─────────▶  │   - referrals w/ DS or no-DS     │
+  │   - build NSEC/NSEC3 chain   │  (records + │   - AXFR includes everything     │
+  │   - sign RRsets (cut-aware)  │   RRSIGs)   │                                  │
+  │   - bump SOA serial          │             │ no private keys on this path     │
+  └──────────────────────────────┘             └──────────────────────────────────┘
+              ▲
+   re-sign scheduler (before expiry)
+```
+
+Two principles:
+
+1. **The read path only reads stored data.** It never holds private keys and never
+   signs. A zone is "signed" if it has a DNSKEY RRset (and NSEC/NSEC3PARAM) at the
+   apex, which is detected from the data, not from a flag on a wrapper type.
+2. **One signing entry point.** `walnut zone load`, the admin API and the scheduler all call
+   the same `ZoneSigner`, so no write path can leave stale signatures.
+
+`ZoneSigner` should be synchronous and callable inside an open rusqlite
+transaction. The admin API (`api/src/records.rs` on the `admin-api` branch) edits
+zones that way.
+
+Because proofs are selected from stored NSEC/NSEC3 records, selection has to work on
+`Records + ZoneInfo`, so `LookupZone` can use it for a plain `Zone`. The logic inside
+`DnsSecZone` today (`closest_nsec`, `find_cover`, `closest_encloser_proof`, `proof`)
+should be rewritten there, with tests, rather than moved. For example,
+`get_nsec_records` looks for the wildcard proof at the parent name instead of at
+`*.<closest encloser>`.
+
+## Key storage
+
+Keys live in the database so that a zone and its keys move and back up together.
+The cost is that a copy of the database is a copy of the signing keys, so the private
+key column must be encrypted.
+
+**Schema** (new migration `03.dnssec.sql`, appended to `MONARCH` in
+`database/mod.rs`; `02` is already the delegation cache):
+
+```sql
+CREATE TABLE IF NOT EXISTS dnssec_key (
+    id          STRING  NOT NULL PRIMARY KEY,
+    zone_id     STRING  NOT NULL REFERENCES zone (id) ON DELETE CASCADE,
+    role        INTEGER NOT NULL,   -- 1 = KSK, 2 = ZSK, 3 = CSK
+    algorithm   INTEGER NOT NULL,   -- DNSSEC algorithm number (13 default)
+    key_tag     INTEGER NOT NULL,
+    public_key  BLOB    NOT NULL,
+    private_key BLOB    NOT NULL,   -- ciphertext
+    nonce       BLOB    NOT NULL,
+    kek_id      STRING  NOT NULL,   -- which master key sealed this row
+    state       INTEGER NOT NULL,   -- published / active / retired
+    created_at  STRING  NOT NULL,
+    activate_at STRING,
+    retire_at   STRING,
+    delete_at   STRING
+);
+
+CREATE TABLE IF NOT EXISTS zone_dnssec (
+    zone_id        STRING  NOT NULL PRIMARY KEY REFERENCES zone (id) ON DELETE CASCADE,
+    enabled        BOOLEAN NOT NULL,
+    nx_proof       INTEGER NOT NULL,  -- 1 = NSEC (default), 2 = NSEC3
+    nsec3_salt     BLOB,
+    nsec3_iters    INTEGER,
+    nsec3_opt_out  BOOLEAN,
+    sig_validity   INTEGER NOT NULL,  -- seconds
+    resign_before  INTEGER NOT NULL   -- re-sign when this close to expiry, seconds
+);
+```
+
+The cascade is only safe once replacing a zone keeps its row (Phase 0). Without
+that, a reload destroys the keys while the parent still publishes the DS, and the
+zone fails validation.
+
+`resign_before` must be less than `sig_validity`, and larger than the longest TTL in
+the zone plus the scheduler interval. Check this when the settings are written.
+
+**Encryption.** Seal each private key with AEAD (AES-256-GCM, via the ring /
+aws-lc-rs dependency that `dnssec-*` already pulls in), binding the key `id` and
+`zone_id` as associated data so a ciphertext cannot be moved between rows. Keep
+plaintext only in `Zeroizing` buffers (already used by `DnsKey`).
+
+**Master key source (open decision).** Options, in order of what I would suggest:
+
+1. A key file referenced by config / `--master-key-file`, mode 0600. Simple, and keeps
+   the key off the DB backup path.
+2. An environment variable. Easy for containers, but leaks through process listings
+   and crash dumps.
+3. An external KMS or HSM behind a small `KeyProvider` trait. Not needed now, but the
+   trait boundary lets us add it without schema changes.
+
+Whatever the source, introduce a `KeyProvider` trait (`seal` / `unseal`) so the
+database code does not know where the master key comes from. The CLI and the server
+both sign, so both need access to it.
+
+## Phases
+
+Sizes are relative: S (a day or less), M (a few days), L (a week or more).
+
+### Phase 0 - Persistence and zone identity (M)
+
+Files: `net/src/database/{mod,zone,record}.rs`, `net/src/bin/walnut/zone.rs`,
+`proto/src/rr/zone.rs`.
+
+- **Attach RRSIGs on load** to the RRset named by their `type_covered`, including at
+  CNAMEs. No `RRSIG` RRset should exist in a loaded `Zone`.
+- **Keep the zone row on replace.** `CatalogStore::upsert` updates zones in place and
+  deletes only rows which are not in the new set.
+- **Make `walnut zone load` replace** the zone of the same name, reusing its ID.
+
+**Done when:** tests show that sign, store, reload, re-sign, reload leaves one
+current signature per RRset and signing key, and that replacing or reloading a zone
+keeps rows which reference it.
+
+### Phase 1 - Interop harness (S-M)
+
+Build the validator before the features, so every later phase is checked against an
+independent implementation, not against our own parsing.
+
+- A fixture zone covering: apex, a plain host, a wildcard, an empty non-terminal, a
+  secure delegation (with DS), an insecure delegation (no DS), glue, a CNAME.
+- Zone checks: BIND `dnssec-verify` or `ldns-verify-zone` on an AXFR of the zone.
+- Answer checks: `delv` with the zone's DS/DNSKEY as a trust anchor against the
+  running server.
+- Referral checks: a real validating resolver, such as Unbound with a stub zone.
+  `delv` does not follow referrals from an authoritative-only server.
+- Helpers skip when a tool is missing locally, but **fail in CI**, so a missing tool
+  cannot pass unnoticed. CI installs the tools (likely a dedicated job).
+- Record the current failures as `#[ignore]`d tests that later phases un-ignore.
+
+**Done when:** the harness runs against a signed zone loaded from SQLite and reports
+its known failures.
+
+### Phase 2 - Signing correctness (M)
+
+Files: `net/src/authority/dnssec/mod.rs`, `proto/src/dnssec/*`.
+
+- Default to ECDSA P-256 (algorithm 13); generation via `EcdsaSigningKey::generate_pkcs8`.
+- **Key roles.** A CSK (flags 257) signs everything. In split mode the KSK (flags 257)
+  signs only the DNSKEY RRset and the ZSK (flags 256) signs everything else.
+- **Cut-aware signing.** Do not sign the NS RRset at a delegation or glue below it;
+  do sign DS. Do not sign or create NSEC records for names occluded below a cut
+  (other than glue / the cut itself).
+- **NSEC/NSEC3 at cuts.** The type bitmap at a delegation is `NS, [DS,] RRSIG, NSEC`.
+  With NSEC3, an insecure delegation has no RRSIG bit.
+- **NSEC/NSEC3 TTL** is the lower of the SOA TTL and SOA MINIMUM (RFC 9077).
+- **Remove stale data** on each run: old signatures, DNSKEYs no longer in the key set,
+  and the previous chain when switching between NSEC and NSEC3. Disabling DNSSEC
+  removes all of it.
+- **Separate signature validity from TTL** in `DnsKey`/`DnssecSigner` (config:
+  `sig_validity`, default e.g. 14 days).
+- **Back-date inception** (e.g. one hour) to tolerate clock skew.
+- **NSEC3 defaults per RFC 9276:** 0 additional iterations, empty salt, opt-out off.
+  NSEC3PARAM kept in sync. (NSEC remains the default.)
+- SOA serial handling: one bump per signing run, then signed with the new serial.
+
+**Done when:** `dnssec-verify` / `ldns-verify-zone` pass on an AXFR of the fixture
+zone, for both NSEC and NSEC3.
+
+### Phase 3 - Serve it correctly (M-L)
+
+Files: `net/src/catalog/mod.rs`, `net/src/authority/mod.rs`, `net/src/lookup.rs`.
+
+- **Rewrite proof selection** over `Records + ZoneInfo` (see Architecture). Detect
+  "signed" from stored data.
+- **Stop dropping DNSSEC records.** `QueryLookup::authority_records()` must keep RRSIG,
+  NSEC and NSEC3 in the authority section (still only when DO is set).
+- **Negative responses** (when DO is set):
+  - NXDOMAIN: SOA + RRSIG(SOA), NSEC covering the name, NSEC covering the wildcard at
+    the closest encloser (NSEC3: closest-encloser proof).
+  - NODATA: SOA + RRSIG, plus the NSEC (or matching NSEC3) whose bitmap lacks the type.
+  - NODATA at an empty non-terminal: with NSEC it has no record of its own, so send
+    the NSEC that covers it.
+  - Wildcard NODATA: proof that the name does not exist, plus the wildcard's bitmap.
+- **Wildcard answers.** Return the wildcard's RRSIG under the query name (the RRSIG
+  `labels` field already records the wildcard), plus the NSEC proof that no closer
+  name exists. Replace the current behaviour where `with_name` clears the RRSIGs.
+  This also applies to wildcards reached through a CNAME chain.
+- **Referrals.** Secure delegation: DS + RRSIG(DS). Insecure: the NSEC (or opt-out
+  NSEC3) proving no DS.
+- **DS at a child apex.** When the server hosts both parent and child, answer the DS
+  query from the parent. Today it routes to the child.
+- **Explicit `RRSIG` queries** gather the signatures attached to every RRset at the
+  name.
+- **NSEC3 owner names** must not make a query for the hash name look like an
+  existing name.
+- **Additional section** includes RRSIGs only when DO is set.
+- **AXFR** includes RRSIG/NSEC/NSEC3/DNSKEY regardless of DO.
+- Replace the `TODO: Add DNSSEC support here` markers in `lookup_response`.
+
+**Done when:** `delv` validates positive, NXDOMAIN, NODATA and wildcard answers from
+the running server, the validating resolver accepts both kinds of referral, and
+`dig +dnssec` shows the expected sections.
+
+### Phase 4 - Operate it (L)
+
+- **Key storage:** migration `03.dnssec.sql`, `KeyProvider` trait, AEAD sealing,
+  `DnsSecKeyStore` (replaces `DnsSecStore`'s in-memory key list).
+- **`ZoneSigner`:** the single sign entry point. Loads zone + keys, rebuilds the NSEC or
+  NSEC3 chain, signs, bumps the serial, persists in one transaction. Incremental
+  re-signing of changed RRsets is a later optimisation; full re-sign first.
+- **Concurrent writers.** The CLI, API and scheduler all rewrite whole zones, so each
+  takes its transaction with `BEGIN IMMEDIATE` before reading.
+- **Re-sign scheduler:** a server task that re-signs the whole zone when any signature
+  is within `resign_before` of expiry, and on key-state changes. Report the earliest
+  expiry and any signing failure through telemetry.
+- **`walnut zone` commands:** `dnssec enable|disable <zone>`, `dnssec key generate|list|retire`,
+  `dnssec sign <zone>`, `dnssec status <zone>` (signature expiry, key states),
+  `dnssec ds <zone>` (DS records, SHA-256, plus CDS/CDNSKEY text to give to the registrar).
+  Disabling a zone whose parent may still publish a DS requires confirmation.
+- **Wire `walnut zone load`** to sign when the zone has DNSSEC enabled, and to reject
+  or strip RRSIG/NSEC/NSEC3 records supplied in the zone file.
+- **Admin API (on the `admin-api` branch).** Any record edit to a signed zone must go
+  through `ZoneSigner`, in the same transaction as the edit.
+- **`DnsSecStore`:** remove it, or reduce it to a thin wrapper over the new key store.
+  It cannot be served as-is.
+
+**Done when:** an operator can enable DNSSEC on a zone, get a DS record, edit a record
+through the CLI/API, and see a validating resolver (`delv`) keep working with no
+manual signing step, including after the original signatures would have expired.
+
+### Phase 5 - Key rollover (M, can follow later)
+
+- CSK and KSK: double-DS or double-signature rollover; requires operator action at the
+  registrar, driven by `dnssec ds` and a state in `dnssec_key.state`.
+- ZSK (split mode only): pre-publish rollover (publish the new DNSKEY, wait, switch
+  signing, retire the old key, remove after TTLs).
+- Timing is driven by the `activate_at` / `retire_at` / `delete_at` columns.
+
+## Dynamic update
+
+`DnsSecZone::update` applies the update to a clone, `Catalog::update` is dead code,
+and plain zones answer `NOTIMP`. Dynamic update is out of scope here. Until it is
+built: either make it return `NOTIMP` explicitly for signed zones, or fix the clone
+bug and route successful updates through `ZoneSigner`. The opcode router already
+answers `NOTIMP` for UPDATE, so nothing is exposed today.
+
+## Risks and open questions
+
+- **Master key handling** is the main security decision; see above.
+- **Database backups contain the (encrypted) keys.** The master key must not be backed
+  up with the database.
+- **Full re-sign cost** is O(zone) per change. Fine for small zones; revisit if zones
+  grow.
+- **Query cost.** Each query loads the whole zone from SQLite, and signing makes a
+  zone several times larger. Measure this in Phase 3.
+- **Secondaries.** A signed zone transferred by AXFR carries its signatures. Whether
+  secondaries re-sign or serve as-is is not addressed here.
+- **Response sizes.** DNSSEC responses are larger. TCP serving and EDNS-aware UDP
+  truncation are already in place; ECDSA P-256 keeps signatures small.
+- **Existing zones** with no DNSSEC columns/rows must keep working: the migration is
+  additive and `zone_dnssec` defaults to disabled. Databases where a zone was loaded
+  twice already hold duplicate zone rows.
+- **Behavioural change risk:** `authority_records()` keeps more record types once DO is
+  set; check cache and client code paths that use `QueryLookup`.
+
+## Acceptance
+
+DNSSEC is "complete" for this scope when, on the fixture zone loaded from SQLite, with
+NSEC and with NSEC3:
+
+1. `dnssec-verify` (or `ldns-verify-zone`) passes on an AXFR.
+2. `delv` validates a positive answer, NXDOMAIN, NODATA and a wildcard answer from
+   `walnut-server`, and a validating resolver accepts a secure and an insecure
+   referral, using only the DS as the trust anchor.
+3. The zone survives a reload, a re-sign cycle and a key rollover without a
+   validation failure.
+4. No private key material appears in logs, in `Debug` output, or unencrypted in the
+   database file.
