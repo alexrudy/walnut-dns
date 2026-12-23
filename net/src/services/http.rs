@@ -1,22 +1,23 @@
 use std::{
     convert::Infallible,
-    fmt, io,
+    io,
     marker::PhantomData,
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
 use chateau::info::ConnectionInfo;
-use http::HeaderMap;
+use futures::future::BoxFuture;
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use tokio_util::codec::{Decoder, Encoder as _};
 use tracing::debug;
 use walnut_proto::op::Message;
 
 use crate::messages::{Protocol, server::Decoded};
 use crate::{
-    codec::{DnsCodec, DnsCodecRecovery},
+    codec::{CodecError, DnsCodec, DnsCodecRecovery, DnsRequest},
     error::HickoryError,
 };
 
@@ -61,14 +62,24 @@ impl http_body::Body for DnsBody {
     }
 }
 
-#[derive(Debug, Clone)]
+/// The largest DNS message there can be.
+pub const MAX_MESSAGE_SIZE: usize = u16::MAX as usize;
+
+/// A request extension naming who a request is from, when the connection does not
+/// say: behind a reverse proxy, for instance. `None` means nobody can tell, and it
+/// overrides the connection's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientAddress(pub Option<SocketAddr>);
+
+/// Serve DNS over HTTP ([RFC 8484](https://datatracker.ietf.org/doc/html/rfc8484)).
+#[derive(Debug, Clone, Default)]
 pub struct DnsOverHttpLayer {
-    version: http::Version,
+    _priv: (),
 }
 
 impl DnsOverHttpLayer {
-    pub fn new(version: http::Version) -> Self {
-        Self { version }
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -76,301 +87,179 @@ impl<S> tower::Layer<S> for DnsOverHttpLayer {
     type Service = DnsOverHttp<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        DnsOverHttp::new(inner, self.version)
+        DnsOverHttp::new(inner)
     }
 }
 
+/// Turns HTTP requests into DNS messages for the inner service.
+///
+/// The path is not checked. A bad request gets an HTTP error status. The client's
+/// address is taken from a [`ClientAddress`] extension, or else from the
+/// connection's [`ConnectionInfo`]; with neither, the DNS request has no peer.
 #[derive(Debug, Clone)]
 pub struct DnsOverHttp<S> {
     dns_service: S,
-    version: http::Version,
-    codec: DnsCodecRecovery<Message, Decoded<Message>>,
 }
 
 impl<S> DnsOverHttp<S> {
-    pub fn new(dns_service: S, version: http::Version) -> Self {
-        Self {
-            dns_service,
-            version,
-            codec: DnsCodec::new(false, None).with_recovery(),
-        }
+    pub fn new(dns_service: S) -> Self {
+        Self { dns_service }
     }
 }
 
 impl<S, B> tower::Service<http::Request<B>> for DnsOverHttp<S>
 where
-    S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError> + Clone,
-    B: http_body::Body,
-    B::Data: fmt::Debug + AsRef<[u8]>,
+    S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send,
+    B: http_body::Body + Send + 'static,
+    B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     type Response = http::Response<DnsBody>;
 
     type Error = HickoryError;
 
-    type Future = DnsOverHttpFuture<B, S>;
+    type Future = BoxFuture<'static, Result<Self::Response, HickoryError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.dns_service.poll_ready(cx)
     }
 
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
-        let service = self.dns_service.clone();
-        let service = std::mem::replace(&mut self.dns_service, service);
-        let addr = req
+        let replacement = self.dns_service.clone();
+        let service = std::mem::replace(&mut self.dns_service, replacement);
+        Box::pin(answer(service, req))
+    }
+}
+
+fn client_address<B>(request: &http::Request<B>) -> Option<SocketAddr> {
+    match request.extensions().get::<ClientAddress>() {
+        Some(client) => client.0,
+        None => request
             .extensions()
             .get::<ConnectionInfo<SocketAddr>>()
-            .map_or((Ipv4Addr::LOCALHOST, 0).into(), |info| *info.remote_addr());
+            .map(|info| *info.remote_addr()),
+    }
+}
 
-        match req.method() {
-            &http::Method::GET => match req.uri().query().and_then(|q| {
-                q.split('&')
-                    .filter_map(|item| item.split_once('='))
-                    .find(|(key, _)| *key == "dns")
-            }) {
-                Some((_, value)) => {
-                    let data: bytes::BytesMut =
-                        match data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()) {
-                            Ok(data) => bytes::Bytes::from(data).into(),
-                            Err(error) => {
-                                return DnsOverHttpFuture::error(
-                                    HickoryError::Recv(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        error,
-                                    )),
-                                    self.version,
-                                    addr,
-                                    self.codec.clone(),
-                                );
-                            }
-                        };
+/// An HTTP response with a status and nothing else.
+fn status(version: http::Version, status: http::StatusCode) -> http::Response<DnsBody> {
+    let mut response = http::Response::new(DnsBody::empty());
+    *response.status_mut() = status;
+    *response.version_mut() = version;
+    response
+}
 
-                    DnsOverHttpFuture::decode(data, service, self.version, addr, self.codec.clone())
-                }
-                None => DnsOverHttpFuture::error(
-                    HickoryError::Recv(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "No dns query on GET request",
-                    )),
-                    self.version,
-                    addr,
-                    self.codec.clone(),
-                ),
-            },
-            &http::Method::POST => {
-                let body = req.into_body();
-                DnsOverHttpFuture::post(body, service, self.version, addr, self.codec.clone())
+/// The DNS message a request carries, or the status which says what is wrong with it.
+async fn read_message<B>(request: http::Request<B>) -> Result<BytesMut, http::StatusCode>
+where
+    B: http_body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    use http::StatusCode;
+
+    match *request.method() {
+        http::Method::GET => {
+            let value = request
+                .uri()
+                .query()
+                .and_then(|query| query.split('&').find_map(|item| item.strip_prefix("dns=")))
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            // Four characters of base64 carry three bytes.
+            if value.len() > MAX_MESSAGE_SIZE.div_ceil(3) * 4 {
+                return Err(StatusCode::URI_TOO_LONG);
             }
-            method => DnsOverHttpFuture::error(
-                HickoryError::Recv(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Invalid method: {method}"),
-                )),
-                self.version,
-                addr,
-                self.codec.clone(),
-            ),
+            let data = data_encoding::BASE64URL_NOPAD
+                .decode(value.as_bytes())
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            Ok(Bytes::from(data).into())
         }
+        http::Method::POST => {
+            if !request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .is_some_and(|value| value == MIME_APPLICATION_DNS)
+            {
+                return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            }
+            let body = std::pin::pin!(Limited::new(request.into_body(), MAX_MESSAGE_SIZE));
+            let collected = body.collect().await.map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            })?;
+            Ok(collected.to_bytes().into())
+        }
+        _ => Err(StatusCode::METHOD_NOT_ALLOWED),
     }
 }
 
-#[pin_project::pin_project(project=StateProject)]
-enum DoHFState<B, S>
-where
-    S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>,
-{
-    Collect {
-        #[pin]
-        body: B,
-        bytes: Option<BytesMut>,
-        trailers: HeaderMap,
-        service: Option<S>,
-    },
-    Execute {
-        #[pin]
-        future: S::Future,
-    },
-    Decode {
-        bytes: BytesMut,
-        service: S,
-    },
-    Error {
-        error: Option<HickoryError>,
-    },
-}
-
-#[pin_project::pin_project]
-pub struct DnsOverHttpFuture<B, S>
-where
-    S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>,
-{
-    #[pin]
-    state: DoHFState<B, S>,
-    version: http::Version,
-    address: SocketAddr,
-    codec: DnsCodecRecovery<Message, Decoded<Message>>,
-}
-
-impl<B, S> DnsOverHttpFuture<B, S>
-where
-    S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>,
-{
-    fn error(
-        error: HickoryError,
-        version: http::Version,
-        address: SocketAddr,
-        codec: DnsCodecRecovery<Message, Decoded<Message>>,
-    ) -> Self {
-        Self {
-            state: DoHFState::Error { error: Some(error) },
-            version,
-            address,
-            codec,
-        }
-    }
-
-    fn decode(
-        bytes: BytesMut,
-        service: S,
-        version: http::Version,
-        address: SocketAddr,
-        codec: DnsCodecRecovery<Message, Decoded<Message>>,
-    ) -> Self {
-        Self {
-            state: DoHFState::Decode { bytes, service },
-            version,
-            address,
-            codec,
-        }
-    }
-
-    fn post(
-        body: B,
-        service: S,
-        version: http::Version,
-        address: SocketAddr,
-        codec: DnsCodecRecovery<Message, Decoded<Message>>,
-    ) -> Self {
-        Self {
-            state: DoHFState::Collect {
-                body,
-                bytes: Some(BytesMut::with_capacity(512)),
-                trailers: HeaderMap::new(),
-                service: Some(service),
-            },
-            version,
-            address,
-            codec,
-        }
-    }
-
-    fn respond(
-        mut self: Pin<&mut Self>,
-        message: Message,
-    ) -> Result<http::Response<DnsBody>, HickoryError> {
-        let mut buf = BytesMut::with_capacity(512);
-        self.as_mut().project().codec.encode(message, &mut buf)?;
-
-        let response = http::Response::builder()
-            .status(http::StatusCode::OK)
-            .version(self.version)
-            .header(http::header::CONTENT_TYPE, MIME_APPLICATION_DNS)
-            .header(http::header::CONTENT_LENGTH, buf.len())
-            .body(DnsBody {
-                data: Some(buf.freeze()),
-            })
-            .unwrap();
-        Ok(response)
-    }
-}
-
-impl<B, S> Future for DnsOverHttpFuture<B, S>
+async fn answer<S, B>(
+    mut service: S,
+    request: http::Request<B>,
+) -> Result<http::Response<DnsBody>, HickoryError>
 where
     S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>,
     B: http_body::Body,
-    B::Data: fmt::Debug + AsRef<[u8]>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    type Output = Result<http::Response<DnsBody>, HickoryError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.as_mut().project();
-
-        loop {
-            match this.state.as_mut().project() {
-                StateProject::Collect {
-                    body,
-                    bytes,
-                    trailers,
-                    service,
-                } => match ready!(body.poll_frame(cx)) {
-                    Some(Ok(frame)) if frame.is_data() => {
-                        bytes
-                            .as_mut()
-                            .unwrap()
-                            .extend_from_slice(frame.into_data().unwrap().as_ref());
-                    }
-                    Some(Ok(frame)) => {
-                        let tr = frame.into_trailers().unwrap();
-                        trailers.extend(tr);
-                    }
-                    Some(Err(err)) => {
-                        return Poll::Ready(Err(HickoryError::Recv(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            err,
-                        ))));
-                    }
-                    None => {
-                        let bytes = bytes.take().unwrap();
-                        let service = service.take().unwrap();
-                        this.state.set(DoHFState::Decode { bytes, service })
-                    }
-                },
-                StateProject::Decode { bytes, service } => match this.codec.decode(bytes) {
-                    Ok(Some(request)) => {
-                        match request.with_address(*this.address, Protocol::Https) {
-                            crate::codec::DnsRequest::Message(request) => {
-                                let future = service.call(request.message);
-                                this.state.set(DoHFState::Execute { future })
-                            }
-                            crate::codec::DnsRequest::Failed((response, _)) => {
-                                return Poll::Ready(self.respond(response));
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        return Poll::Ready(Err(HickoryError::Recv(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "Insufficient data for decoder",
-                        ))));
-                    }
-                    Err(error) => match error {
-                        crate::codec::CodecError::DropMessage(proto_error, _)
-                        | crate::codec::CodecError::Protocol(proto_error) => {
-                            return Poll::Ready(Err(HickoryError::Protocol(proto_error)));
-                        }
-                        crate::codec::CodecError::FailedMessage(header, response_code) => {
-                            let response =
-                                Message::error_msg(header.id, header.op_code, response_code);
-                            return Poll::Ready(self.respond(response));
-                        }
-                        crate::codec::CodecError::IO(error) => {
-                            return Poll::Ready(Err(HickoryError::Recv(error)));
-                        }
-                    },
-                },
-                StateProject::Execute { future } => match ready!(future.poll(cx)) {
-                    Ok(message) => {
-                        return Poll::Ready(self.respond(message));
-                    }
-                    Err(error) => return Poll::Ready(Err(error)),
-                },
-                StateProject::Error { error } => {
-                    return Poll::Ready(Err(error.take().expect("polled after error")));
-                }
-            };
+    let version = request.version();
+    let address = client_address(&request);
+    let mut bytes = match read_message(request).await {
+        Ok(bytes) => bytes,
+        Err(code) => {
+            debug!(%code, "DNS over HTTPS got an invalid request");
+            let mut response = status(version, code);
+            if code == http::StatusCode::METHOD_NOT_ALLOWED {
+                response.headers_mut().insert(
+                    http::header::ALLOW,
+                    http::HeaderValue::from_static("GET, POST"),
+                );
+            }
+            return Ok(response);
         }
-    }
+    };
+
+    let mut codec: DnsCodecRecovery<Message, Decoded<Message>> =
+        DnsCodec::new(false, None).with_recovery();
+    let message = match codec.decode(&mut bytes) {
+        Ok(Some(request)) => {
+            let request = match address {
+                Some(address) => request.with_address(address, Protocol::Https),
+                None => request.without_address(Protocol::Https),
+            };
+            match request {
+                DnsRequest::Message(request) => service.call(request.message).await?,
+                DnsRequest::Failed((response, _)) => response,
+            }
+        }
+        Err(CodecError::FailedMessage(header, response_code)) => {
+            Message::error_msg(header.id, header.op_code, response_code)
+        }
+        Ok(None) | Err(_) => {
+            debug!("DNS over HTTPS got something which is not a DNS message");
+            return Ok(status(version, http::StatusCode::BAD_REQUEST));
+        }
+    };
+
+    let mut buffer = BytesMut::with_capacity(512);
+    codec.encode(message, &mut buffer)?;
+
+    let mut response = status(version, http::StatusCode::OK);
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static(MIME_APPLICATION_DNS),
+    );
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_LENGTH, buffer.len().into());
+    *response.body_mut() = DnsBody::new(buffer.freeze());
+    Ok(response)
 }
 
 #[derive(Debug, Clone)]
@@ -421,19 +310,22 @@ impl VerifyRequest {
             ));
         }
 
-        match request
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .map(|v| v.to_str())
-        {
-            Some(Ok(ctype)) if ctype == MIME_APPLICATION_DNS => {}
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported content type",
-                ));
-            }
-        };
+        // Only a POST has a body to describe.
+        if request.method() == http::Method::POST {
+            match request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .map(|v| v.to_str())
+            {
+                Some(Ok(ctype)) if ctype == MIME_APPLICATION_DNS => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported content type",
+                    ));
+                }
+            };
+        }
 
         match request
             .headers()
@@ -445,6 +337,10 @@ impl VerifyRequest {
                 for mime_and_quality in ctype.split(',') {
                     let mut parts = mime_and_quality.splitn(2, ';');
                     match parts.next() {
+                        Some(mime) if mime.trim() == "*/*" => {
+                            found = true;
+                            break;
+                        }
                         Some(mime) if mime.trim() == MIME_APPLICATION_DNS => {
                             found = true;
                             break;
@@ -465,12 +361,8 @@ impl VerifyRequest {
                 }
             }
             Some(Err(e)) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "accept not specified",
-                ));
-            }
+            // Accept is recommended, not required.
+            None => {}
         };
 
         Ok(())
@@ -551,6 +443,79 @@ where
             VDoHProjected::Error(error) => {
                 Poll::Ready(Err(error.take().expect("polled after error returned")))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::Full;
+    use tower::ServiceExt as _;
+    use walnut_proto::op::Query;
+    use walnut_proto::rr::RecordType;
+    use walnut_proto::serialize::binary::BinEncodable as _;
+
+    use super::*;
+
+    fn query() -> Vec<u8> {
+        let mut message = Message::query();
+        message.add_query(Query::query("example.com.".parse().unwrap(), RecordType::A));
+        message.to_bytes().unwrap()
+    }
+
+    fn post(body: Vec<u8>) -> http::Request<Full<Bytes>> {
+        http::Request::post("/dns-query")
+            .header(http::header::CONTENT_TYPE, MIME_APPLICATION_DNS)
+            .body(Full::new(body.into()))
+            .unwrap()
+    }
+
+    /// The status of the response, and who the DNS service was told had asked.
+    async fn send(request: http::Request<Full<Bytes>>) -> (u16, Option<Option<SocketAddr>>) {
+        let asked = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let record = asked.clone();
+        let service = tower::service_fn(move |request: Decoded<Message>| {
+            *record.lock() = Some(request.peer());
+            std::future::ready(Ok::<_, HickoryError>(request.into_inner()))
+        });
+        let response = DnsOverHttp::new(service).oneshot(request).await.unwrap();
+        let asked = *asked.lock();
+        (response.status().as_u16(), asked)
+    }
+
+    #[tokio::test]
+    async fn get_and_post_reach_the_service() {
+        assert_eq!(send(post(query())).await, (200, Some(None)));
+
+        let encoded = data_encoding::BASE64URL_NOPAD.encode(&query());
+        let get = http::Request::get(format!("/dns-query?dns={encoded}"))
+            .body(Full::default())
+            .unwrap();
+        assert_eq!(send(get).await, (200, Some(None)));
+    }
+
+    #[tokio::test]
+    async fn the_client_address_extension_overrides_the_connection() {
+        let address: SocketAddr = "192.0.2.1:0".parse().unwrap();
+        let mut request = post(query());
+        request
+            .extensions_mut()
+            .insert(ClientAddress(Some(address)));
+        assert_eq!(send(request).await, (200, Some(Some(address))));
+    }
+
+    #[tokio::test]
+    async fn bad_requests_get_a_status() {
+        let empty = |request: http::request::Builder| request.body(Full::default()).unwrap();
+        for (request, code) in [
+            (empty(http::Request::get("/dns-query")), 400),
+            (empty(http::Request::get("/dns-query?dns=!!")), 400),
+            (empty(http::Request::put("/dns-query")), 405),
+            (empty(http::Request::post("/dns-query")), 415),
+            (post(vec![1, 2, 3]), 400),
+            (post(vec![0; MAX_MESSAGE_SIZE + 1]), 413),
+        ] {
+            assert_eq!(send(request).await, (code, None));
         }
     }
 }

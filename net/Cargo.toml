@@ -46,6 +46,8 @@ webpki-roots = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 walnut-proto.path = "../proto"
+listenfd = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true, features = ["http1", "http2", "server", "server-auto", "tokio"] }
 
 [dependencies.uuid]
 workspace = true
@@ -92,7 +94,7 @@ features = [
 serde_json = "1.0"
 metrics-util.workspace = true
 tempfile = "3.27"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 tower = "0.5"
 tower-http = { workspace = true, features = ["trace"] }
 toml_edit = { workspace = true, features = ["serde"] }
@@ -113,7 +115,7 @@ h2-ring = ["h2"]
 h2-aws-lc = ["h2"]
 pool = ["dep:bb8"]
 bundled = ["rusqlite/bundled"]
-cli = ["dep:metrics-exporter-prometheus", "dep:clap", "dep:toml_edit", "dep:tracing-subscriber", "tokio/signal", "tokio/fs", "tokio/macros"]
+cli = ["dep:metrics-exporter-prometheus", "dep:clap", "dep:listenfd", "http", "dep:hyper", "hyper/server", "dep:hyper-util", "tokio/sync", "dep:toml_edit", "dep:tracing-subscriber", "tokio/signal", "tokio/fs", "tokio/macros"]
 __dnssec = ["walnut-proto/__dnssec", "dep:rustls-pki-types", "dep:zeroize"]
 dnssec-aws-lc-rs = ["walnut-proto/dnssec-aws-lc-rs", "__dnssec"]
 dnssec-ring = ["walnut-proto/dnssec-ring", "__dnssec"]

@@ -2,6 +2,7 @@
 
 use std::marker::PhantomData;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use chateau::{info::HasConnectionInfo, server::Protocol};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -15,6 +16,7 @@ use super::connection::{DnsConnection, DnsFramedStream};
 #[derive(Debug, Default)]
 pub struct DnsOverStream<IO> {
     protocol: DnsProtocol,
+    idle_timeout: Option<Duration>,
     stream: PhantomData<fn(IO)>,
 }
 
@@ -22,6 +24,7 @@ impl<IO> DnsOverStream<IO> {
     pub fn tcp() -> Self {
         Self {
             protocol: DnsProtocol::Tcp,
+            idle_timeout: None,
             stream: PhantomData,
         }
     }
@@ -30,8 +33,18 @@ impl<IO> DnsOverStream<IO> {
     pub fn tls() -> Self {
         Self {
             protocol: DnsProtocol::Tls,
+            idle_timeout: None,
             stream: PhantomData,
         }
+    }
+}
+
+impl<IO> DnsOverStream<IO> {
+    /// Close connections which are idle for `timeout`. They are otherwise kept
+    /// until the client closes them. See [`DnsConnection::with_idle_timeout`].
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = Some(timeout);
+        self
     }
 }
 
@@ -48,7 +61,11 @@ where
     type Connection = DnsConnection<S, DnsFramedStream<IO>>;
 
     fn serve_connection(&self, stream: IO, service: S) -> Self::Connection {
-        DnsConnection::streamed(service, stream, self.protocol)
+        let connection = DnsConnection::streamed(service, stream, self.protocol);
+        match self.idle_timeout {
+            Some(timeout) => connection.with_idle_timeout(timeout),
+            None => connection,
+        }
     }
 }
 

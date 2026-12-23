@@ -3,6 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 use std::{fmt, io};
 
 use chateau::info::HasConnectionInfo;
@@ -10,6 +11,7 @@ use chateau::server::Connection;
 use futures::stream::FuturesUnordered;
 use futures::{Sink, Stream, TryStream};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{Instant, Sleep};
 use tokio_util::codec::Framed;
 use tracing::instrument::Instrumented;
 use tracing::{Instrument, debug, debug_span, trace, trace_span};
@@ -170,6 +172,11 @@ where
     }
 }
 
+struct IdleTimer {
+    timeout: Duration,
+    sleep: Pin<Box<Sleep>>,
+}
+
 #[pin_project::pin_project]
 pub struct DnsConnection<S, F>
 where
@@ -183,6 +190,12 @@ where
     #[pin]
     tasks: FuturesUnordered<Instrumented<AddressedFuture<S::Future>>>,
     cancelled: bool,
+
+    idle: Option<IdleTimer>,
+    /// A query was read, or a response written, since the timer was last checked.
+    progressed: bool,
+    /// The client is not taking responses as fast as they are ready.
+    write_blocked: bool,
 }
 
 impl<S, F> DnsConnection<S, F>
@@ -196,7 +209,25 @@ where
             codec_send_ready: false,
             tasks: FuturesUnordered::new(),
             cancelled: false,
+            idle: None,
+            progressed: false,
+            write_blocked: false,
         }
+    }
+
+    /// Close the connection once it has been idle for `timeout`. For streams only,
+    /// and must be called within a tokio runtime.
+    ///
+    /// Idle means that no whole query has arrived and no response has been written,
+    /// while the server is not working on an answer. So this also bounds a TLS
+    /// handshake, a query which arrives a few bytes at a time, and a client which
+    /// does not read its responses.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle = Some(IdleTimer {
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        });
+        self
     }
 }
 
@@ -280,6 +311,8 @@ where
                             .instrument(debug_span!(parent: None, "message", %id)),
                     );
                     trace!(%id, "Spawned task");
+                    // A client which only sends, and never reads, is not making progress.
+                    *this.progressed |= !*this.write_blocked;
                     *this.service = ServiceState::Pending(Some(svc));
                     return Ok(ReadAction::Spawned).into();
                 }
@@ -290,6 +323,7 @@ where
                             .instrument(trace_span!(parent: None, "message", %id)),
                     );
                     trace!(%id, "Spawned error response");
+                    *this.progressed |= !*this.write_blocked;
                     return Ok(ReadAction::Spawned).into();
                 }
 
@@ -353,7 +387,9 @@ where
         loop {
             if !self.codec_send_ready {
                 let this = self.as_mut().project();
-                ready!(this.codec.poll_ready(cx))?;
+                let ready = this.codec.poll_ready(cx);
+                *this.write_blocked = ready.is_pending();
+                ready!(ready)?;
                 *this.codec_send_ready = true;
             }
 
@@ -368,6 +404,7 @@ where
             trace!(id=%message.0.id, "Writing message");
             *this.codec_send_ready = false;
             this.codec.start_send(message).map_err(HickoryError::from)?;
+            *this.progressed = true;
         }
     }
 
@@ -383,6 +420,29 @@ where
     }
 }
 
+impl<S, F> DnsConnection<S, F>
+where
+    S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>,
+{
+    /// Ready when the connection has been idle for too long.
+    fn poll_idle(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        let Some(idle) = this.idle else {
+            return Poll::Pending;
+        };
+
+        let resolving = !this.tasks.is_empty() && !*this.write_blocked;
+        if std::mem::take(this.progressed) || resolving {
+            idle.sleep.as_mut().reset(Instant::now() + idle.timeout);
+        }
+        if resolving {
+            // The answer will wake the connection.
+            return Poll::Pending;
+        }
+        idle.sleep.as_mut().poll(cx)
+    }
+}
+
 impl<S, F> Future for DnsConnection<S, F>
 where
     S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>,
@@ -392,6 +452,22 @@ where
     type Output = Result<(), HickoryError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Poll::Ready(result) = self.as_mut().poll_io(cx) {
+            return Poll::Ready(result);
+        }
+        ready!(self.poll_idle(cx));
+        debug!("closing idle connection");
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S, F> DnsConnection<S, F>
+where
+    S: tower::Service<Decoded<Message>, Response = Message, Error = HickoryError>,
+    F: Stream<Item = Result<DnsRequest, CodecError>>
+        + Sink<(Message, SocketAddr), Error = CodecError>,
+{
+    fn poll_io(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), HickoryError>> {
         loop {
             // Write as much as we can before pending.
             if let Poll::Ready(Err(error)) = self.as_mut().poll_write(cx) {
@@ -472,4 +548,95 @@ fn sanitize_address(address: &SocketAddr) -> Result<(), io::Error> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+    use tokio::task::JoinHandle;
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A connection which answers each query after `delay`, and the client's end of it.
+    fn connect(
+        delay: Duration,
+        buffer: usize,
+    ) -> (DuplexStream, JoinHandle<Result<(), HickoryError>>) {
+        let (client, server) = tokio::io::duplex(buffer);
+        let service = tower::service_fn(move |request: Decoded<Message>| {
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok::<_, HickoryError>(request.into_inner())
+            })
+        });
+        let connection = DnsConnection::streamed_unprotected(service, server, Protocol::Tcp)
+            .with_idle_timeout(TIMEOUT);
+        (client, tokio::spawn(connection))
+    }
+
+    /// A query, with its length as sent over a stream.
+    fn query() -> Vec<u8> {
+        let mut message = vec![0, 17, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        message.extend([0, 0, 1, 0, 1]); // The root name, type A, class IN.
+        message
+    }
+
+    async fn closed_after(
+        connection: JoinHandle<Result<(), HickoryError>>,
+        start: Instant,
+    ) -> Duration {
+        let limit = Duration::from_secs(600);
+        let finished = tokio::time::timeout(limit, connection).await;
+        finished.expect("connection was not closed").unwrap().ok();
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_client_is_disconnected() {
+        let (_client, connection) = connect(Duration::ZERO, 1024);
+        assert_eq!(closed_after(connection, Instant::now()).await, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trickle_of_bytes_does_not_hold_the_connection_open() {
+        let (mut client, connection) = connect(Duration::ZERO, 1024);
+        let start = Instant::now();
+        tokio::spawn(async move {
+            for byte in query() {
+                if client.write_all(&[byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(TIMEOUT / 2).await;
+            }
+        });
+        assert_eq!(closed_after(connection, start).await, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_answers_are_not_cut_off() {
+        let (mut client, connection) = connect(TIMEOUT * 3, 1024);
+        let start = Instant::now();
+        client.write_all(&query()).await.unwrap();
+        let length = client.read_u16().await.expect("a response");
+        let mut response = vec![0; length.into()];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(start.elapsed(), TIMEOUT * 3);
+
+        // The idle time starts again once the answer is written.
+        assert_eq!(closed_after(connection, start).await, TIMEOUT * 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_which_never_reads_is_disconnected() {
+        let (mut client, connection) = connect(Duration::ZERO, 64);
+        let start = Instant::now();
+        tokio::spawn(async move {
+            while client.write_all(&query()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        assert!(closed_after(connection, start).await < TIMEOUT * 3);
+    }
 }

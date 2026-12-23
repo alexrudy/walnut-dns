@@ -52,7 +52,7 @@ impl<Req, Res> DnsCodec<Req, Res> {
             #[cfg(feature = "tls")]
             Protocol::Tls => (true, Some(u16::MAX)),
             Protocol::Udp => (false, Some(MAX_RECEIVE_BUFFER_SIZE as u16)),
-            #[cfg(feature = "h2")]
+            #[cfg(feature = "http")]
             Protocol::Https => (false, None),
         };
 
