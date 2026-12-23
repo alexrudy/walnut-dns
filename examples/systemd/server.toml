@@ -1,0 +1,35 @@
+# /etc/walnut-dns/server.toml
+database = "/var/lib/walnut-dns/zones.db"
+
+# The addresses to serve are set in walnut-dns.socket. `listen` here is only used
+# when the server is run without it.
+
+# How to answer queries of type ANY (RFC 8482): "full", "minimal", "hinfo" or "notimp"
+any_policy = "minimal"
+
+# Close TCP and DoT connections which are idle this long.
+idle_timeout = "10s"
+
+# Prometheus metrics. Off unless set; bind it to a private address.
+# metrics_address = "127.0.0.1:9153"
+
+# Uncomment to resolve names this server is not authoritative for.
+# Allow only your own networks: an open resolver can be used to attack others.
+# [recursion]
+# allow = ["127.0.0.0/8", "::1/128", "192.168.0.0/16"]
+# timeout = "10s"
+# cache = "/var/cache/walnut-dns/cache.db"
+
+# Uncomment to serve DNS over TLS, after setting up walnut-dns-dot.socket and the
+# certificate as described in README.md.
+# [dot]
+# certificate = "tls/fullchain.pem"
+# key = "tls/privkey.pem"
+
+# Uncomment to serve DNS over HTTP, without TLS, for a reverse proxy. Needs
+# walnut-dns-doh.socket: see README.md.
+# [doh]
+# path = "/dns-query"
+# Over a TCP socket, only these may say who a client is (with X-Forwarded-For).
+# The Unix socket in walnut-dns-doh.socket is trusted without being listed.
+# trusted_proxies = ["127.0.0.1/32", "::1/128"]

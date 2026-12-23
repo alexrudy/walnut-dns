@@ -35,9 +35,11 @@ http = { version = "1" }
 http-body = { version = "1" }
 http-body-util = { version = "0.1" }
 hyper = "1"
+hyper-util = "0.1"
 hyperdriver = "0.12.5"
 idna = "1.1.0"
 ipnet = "2.12.1"
+listenfd = "1"
 jiff = { version = "1", default-features = false, features = ["std"] }
 monarch-db = { version = ">=0.1.1" }
 once_cell = "1.21.4"

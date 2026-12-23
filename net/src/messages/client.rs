@@ -892,7 +892,7 @@ pub enum Protocol {
     #[cfg(feature = "tls")]
     Tls,
     /// Https for DNS over HTTPS
-    #[cfg(feature = "h2")]
+    #[cfg(feature = "http")]
     Https,
 }
 
@@ -903,7 +903,7 @@ impl fmt::Display for Protocol {
             Self::Tcp => "tcp",
             #[cfg(feature = "tls")]
             Self::Tls => "tls",
-            #[cfg(feature = "h2")]
+            #[cfg(feature = "http")]
             Self::Https => "https",
         };
 
@@ -919,7 +919,7 @@ impl Protocol {
             Self::Tcp => false,
             #[cfg(feature = "tls")]
             Self::Tls => false,
-            #[cfg(feature = "h2")]
+            #[cfg(feature = "http")]
             Self::Https => false,
         }
     }
@@ -936,7 +936,7 @@ impl Protocol {
             Self::Tcp => false,
             #[cfg(feature = "tls")]
             Self::Tls => true,
-            #[cfg(feature = "h2")]
+            #[cfg(feature = "http")]
             Self::Https => true,
         }
     }

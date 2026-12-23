@@ -639,7 +639,7 @@ async fn server_thread_https(
         .with_shared_service(
             tower::ServiceBuilder::new()
                 .layer(tower_http::trace::TraceLayer::new_for_http())
-                .layer(DnsOverHttpLayer::new(http::Version::HTTP_2))
+                .layer(DnsOverHttpLayer::new())
                 .service(catalog_svc),
         )
         .with_graceful_shutdown(async move {

@@ -1,16 +1,21 @@
 //! `walnut-server`: serve the zones in a walnut database, and optionally recurse.
 //!
 //! Everything is set in a TOML file, `walnut-server.toml` unless `--cfg` names another.
+//! Sockets passed by systemd are served in place of the configured address.
+//! SIGHUP reads the DoT certificate and key again. DoH is served without TLS, for a
+//! reverse proxy to sit in front of.
 
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
+    pin::Pin,
     process::ExitCode,
     sync::Arc,
 };
 
 use chateau::{server::Server, services::SharedService};
 use clap::arg;
+use tower::Layer as _;
 use tracing_subscriber::EnvFilter;
 use walnut_dns::{
     Catalog, SqliteStore,
@@ -21,7 +26,7 @@ use walnut_dns::{
     recursor::{maintenance::spawn_cleanup, stack::RecursiveResolverConfiguration},
     server::{
         CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
-        recursion::{RecursionGateLayer, RecursiveFallbackLayer},
+        recursion::{RecursionConfig, RecursionGateLayer, RecursiveFallbackLayer},
         stream::DnsOverStream,
         udp::{DnsOverUdp, UdpListener},
     },
@@ -29,13 +34,23 @@ use walnut_dns::{
 };
 use walnut_proto::op::Message;
 
-use crate::config::Config;
+type BoxError = Box<dyn std::error::Error>;
+type DnsService = SharedService<Decoded<Message>, Message, HickoryError>;
+type ServerFuture = Pin<Box<dyn Future<Output = Result<(), BoxError>>>>;
+
+use crate::{config::Config, sockets::Sockets};
 
 #[path = "server/config.rs"]
 mod config;
+#[path = "server/doh.rs"]
+mod doh;
+#[path = "server/sockets.rs"]
+mod sockets;
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+#[path = "server/tls.rs"]
+mod tls;
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     // With RUST_LOG unset, a server should still say what it is doing.
     tracing_subscriber::fmt()
         .compact()
@@ -56,7 +71,11 @@ async fn main() -> ExitCode {
         .get_matches();
     let path = args.get_one::<PathBuf>("cfg").expect("cfg has a default");
 
-    match run(path).await {
+    // Before the runtime starts: this changes the environment, which is only safe
+    // while there is a single thread.
+    let inherited = Sockets::inherited();
+
+    match run(path, inherited) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -65,7 +84,13 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main(flavor = "multi_thread")]
+async fn run(
+    path: &Path,
+    inherited: std::io::Result<Option<Sockets>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let inherited =
+        inherited.map_err(|error| format!("could not use the sockets from systemd: {error}"))?;
     let config = Config::load(path)?;
 
     if let Some(address) = config.metrics_address {
@@ -74,7 +99,7 @@ async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(%address, "serving metrics");
     }
 
-    server(config).await
+    server(config, inherited).await
 }
 
 /// Serve Prometheus metrics, with buckets suited to what walnut-dns measures.
@@ -97,25 +122,60 @@ fn install_metrics(address: SocketAddr) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-async fn server(config: Config) -> Result<(), Box<dyn std::error::Error>> {
-    let listen = config.listen;
+async fn server(
+    config: Config,
+    inherited: Option<Sockets>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let connection = rusqlite::Connection::open(&config.database)?;
     let store = SqliteStore::new(connection.into()).await?;
     let catalog = Catalog::new(store).with_any_policy(config.any_policy);
 
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    let certificate = config
+        .dot
+        .as_ref()
+        .map(|dot| tls::Certificate::load(&dot.certificate, &dot.key))
+        .transpose()?;
+
+    // Handled even with nothing to reload, as SIGHUP would otherwise stop the server.
+    #[cfg(unix)]
+    {
+        let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+        let certificate = certificate.clone();
+        tokio::spawn(async move {
+            while hangup.recv().await.is_some() {
+                #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+                if let Some(certificate) = &certificate {
+                    match certificate.reload() {
+                        Ok(()) => tracing::info!("reloaded the TLS certificate"),
+                        Err(error) => {
+                            tracing::warn!(%error, "keeping the old TLS certificate")
+                        }
+                    }
+                    continue;
+                }
+                tracing::info!("nothing to reload on SIGHUP");
+            }
+        });
+    }
+
     // Held until the server stops, so the cache cleanup runs as long as it does.
     let mut _cleanup = None;
-    let catalog_svc: SharedService<Decoded<Message>, Message, HickoryError> = match config.recursion
-    {
-        None => SharedService::new(
-            tower::ServiceBuilder::new()
-                .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-                .layer(MessageMetadataLayer::new())
-                .layer(EdnsLayer::new())
-                .layer(ValidateRequestLayer::new())
-                .layer(ValidateLookupLayer::new())
-                .service(CatalogService::new(catalog)),
-        ),
+    // DoH has its own, as a client the proxy does not name must never recurse.
+    let (catalog_svc, doh_svc): (DnsService, DnsService) = match config.recursion {
+        None => {
+            let service = SharedService::new(
+                tower::ServiceBuilder::new()
+                    .map_request(|incoming: Decoded<Message>| incoming.into_inner())
+                    .layer(MessageMetadataLayer::new())
+                    .layer(EdnsLayer::new())
+                    .layer(ValidateRequestLayer::new())
+                    .layer(ValidateLookupLayer::new())
+                    .service(CatalogService::new(catalog)),
+            );
+            (service.clone(), service)
+        }
         Some(section) => {
             let recursion = section.policy();
             let cache = section.cache;
@@ -147,47 +207,146 @@ async fn server(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 delegations,
             );
 
-            SharedService::new(
+            let inner = SharedService::new(
                 tower::ServiceBuilder::new()
-                    .layer(RecursionGateLayer::new(recursion.clone()))
                     .layer(MessageMetadataLayer::new())
                     .layer(EdnsLayer::new())
                     .layer(ValidateRequestLayer::new())
                     .layer(ValidateLookupLayer::new())
                     .layer(RecursiveFallbackLayer::new(resolver, recursion.timeout))
                     .service(CatalogService::new(catalog)),
-            )
+            );
+            let gate = |policy: RecursionConfig| {
+                SharedService::new(RecursionGateLayer::new(policy).layer(inner.clone()))
+            };
+            let proxied = RecursionConfig {
+                allow_unknown_peer: false,
+                ..recursion.clone()
+            };
+            (gate(recursion), gate(proxied))
         }
     };
 
-    // Bind both before serving, so a conflict on either fails startup.
-    let udp_socket = tokio::net::UdpSocket::bind(listen).await?;
-    let tcp_listener = tokio::net::TcpListener::bind(listen).await?;
+    let sockets = match inherited {
+        Some(sockets) => {
+            let dot_listen = config.dot.as_ref().and_then(|dot| dot.listen);
+            let doh_listen = config.doh.as_ref().and_then(|doh| doh.listen);
+            for listen in [config.listen, dot_listen, doh_listen]
+                .into_iter()
+                .flatten()
+            {
+                tracing::warn!(%listen, "ignoring `listen`: serving the sockets from systemd");
+            }
+            // Never serve a socket meant for TLS in the clear, or leave DoT silently off.
+            match (&config.dot, sockets.dot.is_empty()) {
+                (Some(_), true) => {
+                    return Err("`[dot]` is set, but systemd passed no socket named `dot`".into());
+                }
+                (None, false) => {
+                    return Err("systemd passed a `dot` socket, but there is no `[dot]`".into());
+                }
+                _ => {}
+            }
+            match (&config.doh, sockets.doh.is_empty()) {
+                (Some(_), true) => {
+                    return Err("`[doh]` is set, but systemd passed no socket named `doh`".into());
+                }
+                (None, false) => {
+                    return Err("systemd passed a `doh` socket, but there is no `[doh]`".into());
+                }
+                _ => {}
+            }
+            sockets
+        }
+        None => Sockets::bind(
+            config.listen.unwrap_or_else(config::default_listen),
+            config
+                .dot
+                .as_ref()
+                .map(|dot| dot.listen.unwrap_or_else(config::default_dot_listen)),
+            config
+                .doh
+                .as_ref()
+                .map(|doh| doh.listen.unwrap_or_else(config::default_doh_listen)),
+        )?,
+    };
 
-    let udp = Server::builder()
-        .with_shared_service(catalog_svc.clone())
-        .with_acceptor(UdpListener::new(udp_socket.into()))
-        .with_protocol(DnsOverUdp::new())
-        .with_tokio()
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        });
+    let mut servers: Vec<ServerFuture> = Vec::new();
+    let mut listening = Vec::new();
+
+    for socket in sockets.udp {
+        listening.push(format!("{} (udp)", socket.local_addr()?));
+        let udp = Server::builder()
+            .with_shared_service(catalog_svc.clone())
+            .with_acceptor(UdpListener::new(
+                tokio::net::UdpSocket::from_std(socket)?.into(),
+            ))
+            .with_protocol(DnsOverUdp::new())
+            .with_tokio()
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+        servers.push(Box::pin(async { udp.await.map_err(BoxError::from) }));
+    }
 
     // TCP is required by RFC 7766: clients retry over TCP when a UDP response is truncated.
-    let tcp = Server::builder()
-        .with_shared_service(catalog_svc)
-        .with_acceptor(tcp_listener)
-        .with_protocol(DnsOverStream::tcp())
-        .with_tokio()
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        });
+    for listener in sockets.tcp {
+        listening.push(format!("{} (tcp)", listener.local_addr()?));
+        let tcp = Server::builder()
+            .with_shared_service(catalog_svc.clone())
+            .with_acceptor(tokio::net::TcpListener::from_std(listener)?)
+            .with_protocol(DnsOverStream::tcp().with_idle_timeout(config.idle_timeout))
+            .with_tokio()
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+        servers.push(Box::pin(async { tcp.await.map_err(BoxError::from) }));
+    }
 
-    println!("Server started on {listen} (udp, tcp)");
-    tokio::try_join!(
-        async { udp.await.map_err(Box::<dyn std::error::Error>::from) },
-        async { tcp.await.map_err(Box::<dyn std::error::Error>::from) },
-    )?;
+    if config.dot.is_some() {
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+        if let Some(certificate) = certificate {
+            let tls_config = Arc::new(tls::server_config(certificate)?);
+            for listener in sockets.dot {
+                listening.push(format!("{} (dot)", listener.local_addr()?));
+                let acceptor = chateau::server::conn::tls::TlsAcceptor::new(
+                    tls_config.clone(),
+                    tokio::net::TcpListener::from_std(listener)?,
+                );
+                let server = Server::builder()
+                    .with_shared_service(catalog_svc.clone())
+                    .with_acceptor(acceptor)
+                    .with_protocol(DnsOverStream::tls().with_idle_timeout(config.idle_timeout))
+                    .with_tokio()
+                    .with_graceful_shutdown(async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    });
+                servers.push(Box::pin(async { server.await.map_err(BoxError::from) }));
+            }
+        }
+        #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc")))]
+        {
+            return Err("`[dot]` needs a build with the `tls-ring` or `tls-aws-lc` feature".into());
+        }
+    }
+
+    if let Some(section) = config.doh {
+        let settings = Arc::new(doh::Settings {
+            path: section.path,
+            trusted_proxies: section.trusted_proxies,
+            idle_timeout: config.idle_timeout,
+        });
+        for listener in sockets.doh {
+            listening.push(format!("{} (doh)", listener.describe()?));
+            let serving = doh::serve(listener, doh_svc.clone(), settings.clone(), async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+            servers.push(Box::pin(async { serving.await.map_err(BoxError::from) }));
+        }
+    }
+
+    println!("Server started on {}", listening.join(", "));
+    futures::future::try_join_all(servers).await?;
     println!("...end");
     Ok(())
 }

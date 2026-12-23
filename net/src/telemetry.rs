@@ -114,7 +114,7 @@ pub(crate) fn transport(protocol: Protocol) -> &'static str {
         Protocol::Tcp => "tcp",
         #[cfg(feature = "tls")]
         Protocol::Tls => "tls",
-        #[cfg(feature = "h2")]
+        #[cfg(feature = "http")]
         Protocol::Https => "https",
     }
 }
