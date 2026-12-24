@@ -1,6 +1,6 @@
 //! Metrics emitted by walnut-dns.
 //!
-//! The crate reports through the [`metrics`](::metrics) facade, so it costs next to
+//! The crate reports through the [`metrics`] facade, so it costs next to
 //! nothing until the embedding program installs a recorder (the `walnut-server`
 //! binary installs a Prometheus one). Names are constants here so that code,
 //! tests and documentation agree; [`describe`] registers help text and units.

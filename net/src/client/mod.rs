@@ -176,11 +176,10 @@ impl Client {
         }
     }
 
-    /// Build a client from an existing DNS service.
     /// Build a client from a service, used as is.
     ///
     /// The service is responsible for everything it needs, including EDNS:
-    /// add an [`EdnsRequest`](self::edns::EdnsRequest) layer to advertise a payload size.
+    /// add an [`EdnsRequest`] layer to advertise a payload size.
     pub fn from_service(service: DnsService) -> Self {
         Self { inner: service }
     }
