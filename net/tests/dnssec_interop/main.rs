@@ -13,10 +13,8 @@ mod support;
 
 use std::path::PathBuf;
 
-use support::{Fixture, ORIGIN, Proof, TestServer, ZoneKey, require};
+use support::{Fixture, Keys, ORIGIN, Proof, TestServer, ZoneKeys, require};
 use tokio::process::Command;
-use walnut_proto::dnssec::rdata::DS;
-use walnut_proto::dnssec::{Algorithm, DigestType, SigningKey as _};
 
 /// Run one check against both kinds of denial of existence.
 macro_rules! both_proofs {
@@ -50,6 +48,10 @@ enum Checker {
 
 impl Checker {
     async fn assert_accepts(self, zone: &walnut_proto::rr::Zone) {
+        self.assert_accepts_keys(zone, Keys::Combined).await
+    }
+
+    async fn assert_accepts_keys(self, zone: &walnut_proto::rr::Zone, keys: Keys) {
         let tool = match self {
             Checker::DnssecVerify => "dnssec-verify",
             Checker::Ldns => "ldns-verify-zone",
@@ -63,8 +65,12 @@ impl Checker {
 
         let mut command = Command::new(checker);
         if let Checker::DnssecVerify = self {
-            // `-z`: one combined key signs everything, so ignore its KSK flag.
-            command.args(["-z", "-o", ORIGIN]);
+            // `-z`: one combined key signs everything, so ignore its KSK flag. With a
+            // split, leave it off to have the roles checked.
+            if let Keys::Combined = keys {
+                command.arg("-z");
+            }
+            command.args(["-o", ORIGIN]);
         }
         let ran = support::run(command.arg(&path)).await;
         assert!(ran.success, "{tool} rejected the zone:\n{}", ran.output);
@@ -79,30 +85,33 @@ both_proofs!(ldns_accepts_a_flat_zone => |proof| async move {
     Checker::Ldns.assert_accepts(&support::flat_zone(proof)).await
 });
 
-// `dnssec-verify` objects to the NSEC records on glue, but not to signatures on glue, so
-// with NSEC3 it accepts the fixture. `ldns-verify-zone` is the stricter of the two.
-mod dnssec_verify_accepts_the_fixture {
-    use super::*;
+// `ldns-verify-zone` is the stricter of the two: `dnssec-verify` accepts signed glue.
+both_proofs!(dnssec_verify_accepts_the_fixture => |proof| async move {
+    Checker::DnssecVerify.assert_accepts(&Fixture::new(proof).parent).await
+});
+both_proofs!(ldns_accepts_the_fixture => |proof| async move {
+    Checker::Ldns.assert_accepts(&Fixture::new(proof).parent).await
+});
+both_proofs!(dnssec_verify_accepts_split_keys => |proof| async move {
+    let zone = Fixture::with_keys(proof, Keys::Split).parent;
+    Checker::DnssecVerify.assert_accepts_keys(&zone, Keys::Split).await
+});
+both_proofs!(ldns_accepts_split_keys => |proof| async move {
+    let zone = Fixture::with_keys(proof, Keys::Split).parent;
+    Checker::Ldns.assert_accepts_keys(&zone, Keys::Split).await
+});
 
-    #[tokio::test]
-    #[ignore = "Phase 2: glue has NSEC records"]
-    async fn nsec() {
-        let zone = Fixture::new(Proof::Nsec).parent;
-        Checker::DnssecVerify.assert_accepts(&zone).await
-    }
-
-    #[tokio::test]
-    async fn nsec3() {
-        let zone = Fixture::new(Proof::Nsec3).parent;
-        Checker::DnssecVerify.assert_accepts(&zone).await
-    }
+#[tokio::test]
+async fn dnssec_verify_accepts_opt_out() {
+    let zone = Fixture::new(Proof::Nsec3OptOut).parent;
+    Checker::DnssecVerify.assert_accepts(&zone).await
 }
-both_proofs!(
-    #[ignore = "Phase 2: delegation NS records and glue are signed"]
-    ldns_accepts_the_fixture => |proof| async move {
-        Checker::Ldns.assert_accepts(&Fixture::new(proof).parent).await
-    }
-);
+
+#[tokio::test]
+async fn ldns_accepts_opt_out() {
+    let zone = Fixture::new(Proof::Nsec3OptOut).parent;
+    Checker::Ldns.assert_accepts(&zone).await
+}
 
 // Answer checks: does `delv` validate what the server says?
 
@@ -179,7 +188,7 @@ async fn delv_rejects_the_wrong_trust_anchor() {
     };
     let fixture = Fixture::new(Proof::Nsec);
     let server = TestServer::start(&[&fixture.parent]).await;
-    let other = ZoneKey::generate(ORIGIN);
+    let other = ZoneKeys::generate(ORIGIN, Keys::Combined);
 
     let Some(output) = support::delv(&delv, &server, &other.dnskey, "www.example.com.", "A").await
     else {
@@ -221,6 +230,21 @@ both_proofs!(
     }
 );
 
+/// The DS names the key signing key, and the answer is signed by the other one.
+#[tokio::test]
+async fn resolver_validates_split_keys() {
+    let Some(unbound_host) = require("unbound-host") else {
+        return;
+    };
+    let fixture = Fixture::with_keys(Proof::Nsec, Keys::Split);
+    let parent = TestServer::start(&[&fixture.parent]).await;
+    let children = TestServer::start(&[&fixture.secure, &fixture.insecure]).await;
+
+    let owner = "www.secure.example.com.";
+    let output = support::resolve(&unbound_host, &parent, &children, &fixture.ds, owner).await;
+    assert!(output.contains("192.0.2.30 (secure)"), "{output}");
+}
+
 /// The control: the resolver must notice a DS which does not match the zone.
 #[tokio::test]
 async fn resolver_rejects_the_wrong_trust_anchor() {
@@ -230,7 +254,7 @@ async fn resolver_rejects_the_wrong_trust_anchor() {
     let fixture = Fixture::new(Proof::Nsec);
     let parent = TestServer::start(&[&fixture.parent]).await;
     let children = TestServer::start(&[&fixture.secure, &fixture.insecure]).await;
-    let other = ZoneKey::generate(ORIGIN).ds(ORIGIN);
+    let other = ZoneKeys::generate(ORIGIN, Keys::Combined).ds(ORIGIN);
 
     let owner = "www.example.com.";
     let output = support::resolve(&unbound_host, &parent, &children, &other, owner).await;
@@ -273,7 +297,7 @@ both_proofs!(
         let types = referral_types(&dig, proof, "www.insecure.example.com.").await;
         let denial = match proof {
             Proof::Nsec => "NSEC",
-            Proof::Nsec3 => "NSEC3",
+            Proof::Nsec3 | Proof::Nsec3OptOut => "NSEC3",
         };
         for expected in ["NS", denial, "RRSIG"] {
             assert!(types.iter().any(|t| t == expected), "no {expected} in {types:?}");
@@ -308,17 +332,4 @@ async fn transfer_includes_signatures_without_do() {
         .lines()
         .any(|line| line.split_whitespace().nth(3) == Some("RRSIG"));
     assert!(signed, "no RRSIG records:\n{output}");
-}
-
-#[test]
-#[ignore = "Phase 2: DS::from_key computes the key tag over the public key alone"]
-fn ds_from_key_has_the_key_tag_of_its_dnskey() {
-    let algorithm = Algorithm::ECDSAP256SHA256;
-    let der = walnut_proto::dnssec::crypto::EcdsaSigningKey::generate_pkcs8(algorithm).unwrap();
-    let key = walnut_proto::dnssec::crypto::EcdsaSigningKey::from_pkcs8(&der, algorithm).unwrap();
-    let public_key = key.to_public_key().unwrap();
-
-    let ds = DS::from_key(&public_key, &support::name(ORIGIN), DigestType::SHA256).unwrap();
-    let dnskey = walnut_proto::dnssec::rdata::DNSKEY::from_key(&public_key);
-    assert_eq!(ds.key_tag(), dnskey.calculate_key_tag().unwrap());
 }

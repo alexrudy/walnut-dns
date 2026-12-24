@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 
 #[cfg(feature = "__dnssec")]
-pub use self::dnssec::{DnsKey, DnsSecStore};
+pub use self::dnssec::{DEFAULT_SIG_VALIDITY, DnsKey, DnsSecStore, KeyRole};
 use self::journal::SqliteJournal;
 use crate::catalog::{CatalogError, CatalogManager, CatalogStore};
 use walnut_proto::rr::{Name, Zone, ZoneID};

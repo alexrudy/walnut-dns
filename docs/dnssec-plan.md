@@ -1,7 +1,7 @@
 # DNSSEC plan: authoritative, pre-signed zones
 
-Status: Phases 0 and 1 are implemented; the Phase 1 CI job has not run yet. Phases 2
-to 5 are proposed.
+Status: Phases 0 to 2 are implemented; the CI job for the interop harness has not run
+yet. Phases 3 to 5 are proposed.
 
 ## Scope
 
@@ -44,20 +44,12 @@ probe.
 - **`DnsSecStore` never signs.** It attaches keys on `find` and writes plain
   `Zone`s back. Nothing outside `database/dnssec.rs` uses it, and no binary has any
   DNSSEC option.
-- **Signing in memory works, with the faults below.** `DnsSecZone::secure_zone()`
-  signs a zone and builds NSEC/NSEC3.
+- **Signing in memory works.** `DnsSecZone::secure_zone()` signs a zone and builds
+  NSEC/NSEC3.
 - **No proofs on the wire.** `lookup_response` has `nsecs = None`;
   `get_nsec_records`/`get_nsec3_records` are never called outside the dnssec
   module; `QueryLookup::authority_records()` drops everything but SOA/NS/DS.
-- **Signing is not cut-aware.** `sign_zone` signs every RRset, including the NS set
-  at a delegation and glue, which RFC 4035 section 2.2 forbids. Glue also gets NSEC
-  records.
-- **Every key is a KSK.** `DNSKEY::from_key` sets both the zone-key and
-  secure-entry-point flags (flags 257), and every key signs everything.
-- **`DnsKey` conflates TTL and signature validity.** `DnsKey::build` passes its
-  `ttl` to `DnssecSigner::new` as `sig_duration`.
-- **Signatures are not back-dated and never re-signed.** Inception is `now`; nothing
-  re-signs before expiry.
+- **Signatures are never re-signed** before they expire.
 - **`DnsSecZone::update` leaves memory stale.** It applies updates to a clone. The
   clone shares the journal, so changes can be persisted while the in-memory zone
   stays old.
@@ -217,13 +209,16 @@ its known failures. The expected results of the ignored tests were checked by ha
 against the same zone signed and served by BIND 9.20. Outstanding: confirm that the CI
 job passes.
 
-### Phase 2 - Signing correctness (M)
+### Phase 2 - Signing correctness (M) - done
 
-Files: `net/src/authority/dnssec/mod.rs`, `proto/src/dnssec/*`.
+The signing pass is in `net/src/authority/dnssec/sign.rs`; keys and roles are `DnsKey`
+and `KeyRole` in `net/src/database/dnssec.rs`.
 
 - Default to ECDSA P-256 (algorithm 13); generation via `EcdsaSigningKey::generate_pkcs8`.
 - **Key roles.** A CSK (flags 257) signs everything. In split mode the KSK (flags 257)
-  signs only the DNSKEY RRset and the ZSK (flags 256) signs everything else.
+  signs only the DNSKEY RRset and the ZSK (flags 256) signs everything else. The signer
+  reads the role from the flags: for each algorithm, keys without the SEP flag sign
+  everything but DNSKEY, and either kind signs everything if it is the only kind.
 - **Cut-aware signing.** Do not sign the NS RRset at a delegation or glue below it;
   do sign DS. Do not sign or create NSEC records for names occluded below a cut
   (other than glue / the cut itself).
@@ -232,7 +227,8 @@ Files: `net/src/authority/dnssec/mod.rs`, `proto/src/dnssec/*`.
 - **NSEC/NSEC3 TTL** is the lower of the SOA TTL and SOA MINIMUM (RFC 9077).
 - **Remove stale data** on each run: old signatures, DNSKEYs no longer in the key set,
   and the previous chain when switching between NSEC and NSEC3. Disabling DNSSEC
-  removes all of it.
+  removes all of it. A zone which has a DNSKEY RRset but is given no keys is an error,
+  not stripped.
 - **Separate signature validity from TTL** in `DnsKey`/`DnssecSigner` (config:
   `sig_validity`, default e.g. 14 days).
 - **Back-date inception** (e.g. one hour) to tolerate clock skew.

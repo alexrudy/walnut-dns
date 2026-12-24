@@ -1,21 +1,54 @@
 use std::fmt;
 use std::ops::Deref as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls_pki_types::PrivateKeyDer;
-use walnut_proto::dnssec::crypto::signing_key_from_der;
+use walnut_proto::dnssec::crypto::{EcdsaSigningKey, signing_key_from_der};
 use walnut_proto::dnssec::rdata::DNSKEY;
-use walnut_proto::dnssec::{Algorithm, DnsSecResult, DnssecSigner};
+use walnut_proto::dnssec::{Algorithm, DnsSecResult, DnssecSigner, PublicKey, PublicKeyBuf};
 use walnut_proto::rr::Name;
 use zeroize::Zeroizing;
 
 use crate::ZoneInfo as _;
 use crate::authority::{DnsSecZone, DnsSecZoneError, Journal};
 use crate::catalog::{CatalogError, CatalogStore};
-use walnut_proto::rr::{TimeToLive, Zone};
+use walnut_proto::rr::Zone;
 
 use super::SqliteStore;
 use super::journal::SqliteJournal;
+
+/// How long signatures are valid, unless a key says otherwise.
+pub const DEFAULT_SIG_VALIDITY: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+/// What a key signs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyRole {
+    /// A combined signing key, which signs everything. It has the flags of a
+    /// key signing key (257).
+    #[default]
+    Combined,
+    /// A key signing key (257). With a zone signing key of the same algorithm, it signs
+    /// only the DNSKEY RRset.
+    KeySigning,
+    /// A zone signing key (256), which signs everything but the DNSKEY RRset.
+    ZoneSigning,
+}
+
+impl KeyRole {
+    /// The DNSKEY record data for a key in this role.
+    pub fn dnskey(self, public_key: &dyn PublicKey) -> DNSKEY {
+        match self {
+            KeyRole::Combined | KeyRole::KeySigning => DNSKEY::from_key(public_key),
+            KeyRole::ZoneSigning => DNSKEY::new(
+                true,
+                false,
+                false,
+                PublicKeyBuf::new(public_key.public_bytes().to_vec(), public_key.algorithm()),
+            ),
+        }
+    }
+}
 
 /// DNSSEC cryptographic key for zone signing
 ///
@@ -26,50 +59,70 @@ use super::journal::SqliteJournal;
 pub struct DnsKey {
     key_data: Zeroizing<Box<[u8]>>,
     algorithm: Algorithm,
-    ttl: TimeToLive,
+    role: KeyRole,
+    sig_validity: Duration,
 }
 
 impl fmt::Debug for DnsKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyBuilder")
+        f.debug_struct("DnsKey")
             .field("algorithm", &self.algorithm)
-            .field("ttl", &self.ttl)
+            .field("role", &self.role)
+            .field("sig_validity", &self.sig_validity)
             .finish()
     }
 }
 
 impl DnsKey {
-    /// Create a new DNSSEC key
-    ///
-    /// Creates a new DNSSEC key from the provided key material, algorithm,
-    /// and TTL. The key data should be in DER format.
-    ///
-    /// # Arguments
-    ///
-    /// * `key_data` - The private key data in DER format
-    /// * `algorithm` - The DNSSEC algorithm to use
-    /// * `ttl` - TTL for DNSKEY records created from this key
-    ///
-    /// # Returns
-    ///
-    /// A new DNSKey instance
-    pub fn new(key_data: impl Into<Box<[u8]>>, algorithm: Algorithm, ttl: TimeToLive) -> Self {
+    /// The algorithm of generated keys: ECDSA P-256 with SHA-256 (13).
+    pub const DEFAULT_ALGORITHM: Algorithm = Algorithm::ECDSAP256SHA256;
+
+    /// Create a combined signing key from a private key in DER format.
+    pub fn new(key_data: impl Into<Box<[u8]>>, algorithm: Algorithm) -> Self {
         Self {
             key_data: Zeroizing::new(key_data.into()),
-            ttl,
             algorithm,
+            role: KeyRole::default(),
+            sig_validity: DEFAULT_SIG_VALIDITY,
         }
     }
 
-    fn build(&self, name: Name) -> DnsSecResult<DnssecSigner> {
+    /// Generate a new key with the default algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key cannot be generated.
+    pub fn generate(role: KeyRole) -> DnsSecResult<Self> {
+        let der = EcdsaSigningKey::generate_pkcs8(Self::DEFAULT_ALGORITHM)?;
+        Ok(Self::new(der.secret_pkcs8_der(), Self::DEFAULT_ALGORITHM).with_role(role))
+    }
+
+    /// Set what this key signs.
+    pub fn with_role(mut self, role: KeyRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Set how long signatures made with this key are valid.
+    pub fn with_sig_validity(mut self, sig_validity: Duration) -> Self {
+        self.sig_validity = sig_validity;
+        self
+    }
+
+    /// Make a signer for the zone called `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key data is not a private key for the algorithm.
+    pub fn signer(&self, name: Name) -> DnsSecResult<DnssecSigner> {
         let private = PrivateKeyDer::try_from(self.key_data.as_ref())?;
         let key = signing_key_from_der(&private, self.algorithm)?;
 
         Ok(DnssecSigner::new(
-            DNSKEY::from_key(&key.to_public_key().unwrap()),
+            self.role.dnskey(&key.to_public_key()?),
             key,
             name,
-            self.ttl.into(),
+            self.sig_validity,
         ))
     }
 }
@@ -248,7 +301,7 @@ where
             .set_dnssec_enabled(self.dnssec_enabled)
             .set_journal(self.journal.clone());
         for key in &self.keys {
-            dnsseczone.add_zone_signing_key(key.build(dnsseczone.origin().clone())?)?;
+            dnsseczone.add_zone_signing_key(key.signer(dnsseczone.origin().clone())?)?;
         }
         Ok(dnsseczone)
     }

@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use walnut_dns::Catalog;
 use walnut_dns::authority::{DnsSecZone, NxProofKind, Records as _};
 use walnut_dns::catalog::CatalogManager as _;
-use walnut_dns::database::SqliteStore;
+use walnut_dns::database::{DnsKey, KeyRole, SqliteStore};
 use walnut_dns::messages::server::Decoded;
 use walnut_dns::server::stream::DnsOverStream;
 use walnut_dns::server::udp::{DnsOverUdp, UdpListener};
@@ -24,10 +24,9 @@ use walnut_dns::server::{
     CatalogService, MessageMetadataLayer, ValidateLookupLayer, ValidateRequestLayer,
 };
 use walnut_dns::services::edns::EdnsLayer;
-use walnut_proto::dnssec::crypto::EcdsaSigningKey;
 use walnut_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS};
 use walnut_proto::dnssec::{
-    Algorithm, DigestType, DnssecSigner, Nsec3HashAlgorithm, PublicKey as _, SigningKey as _,
+    Algorithm, DigestType, DnssecSigner, Nsec3HashAlgorithm, PublicKey as _,
 };
 use walnut_proto::op::Message;
 use walnut_proto::rr::rdata::{A, CNAME, NS, SOA};
@@ -43,21 +42,30 @@ const ALGORITHM: Algorithm = Algorithm::ECDSAP256SHA256;
 pub enum Proof {
     Nsec,
     Nsec3,
+    /// NSEC3 which leaves insecure delegations out of the chain.
+    Nsec3OptOut,
 }
 
 impl From<Proof> for NxProofKind {
     fn from(proof: Proof) -> Self {
         match proof {
             Proof::Nsec => NxProofKind::Nsec,
-            // The parameters recommended by RFC 9276.
-            Proof::Nsec3 => NxProofKind::Nsec3 {
+            Proof::Nsec3 => NxProofKind::nsec3(),
+            Proof::Nsec3OptOut => NxProofKind::Nsec3 {
                 algorithm: Nsec3HashAlgorithm::SHA1,
                 salt: Arc::from([]),
                 iterations: 0,
-                opt_out: false,
+                opt_out: true,
             },
         }
     }
+}
+
+/// How a zone's keys divide the signing.
+#[derive(Debug, Clone, Copy)]
+pub enum Keys {
+    Combined,
+    Split,
 }
 
 pub fn name(name: &str) -> Name {
@@ -96,46 +104,45 @@ fn zone(origin: &str, records: Vec<(&str, RData)>) -> Zone {
     zone
 }
 
-/// A combined signing key for one zone.
-pub struct ZoneKey {
+/// The signing keys of one zone.
+pub struct ZoneKeys {
+    /// The key a parent's DS, or a trust anchor, refers to.
     pub dnskey: DNSKEY,
-    signer: DnssecSigner,
+    signers: Vec<DnssecSigner>,
 }
 
-impl ZoneKey {
-    pub fn generate(origin: &str) -> Self {
-        let der = EcdsaSigningKey::generate_pkcs8(ALGORITHM).unwrap();
-        let key = EcdsaSigningKey::from_pkcs8(&der, ALGORITHM).unwrap();
-        let dnskey = DNSKEY::from_key(&key.to_public_key().unwrap());
-        let signer = DnssecSigner::new(
-            dnskey.clone(),
-            Arc::new(key),
-            name(origin),
-            Duration::from_secs(14 * 86400),
-        );
-        Self { dnskey, signer }
+impl ZoneKeys {
+    pub fn generate(origin: &str, keys: Keys) -> Self {
+        let roles: &[KeyRole] = match keys {
+            Keys::Combined => &[KeyRole::Combined],
+            Keys::Split => &[KeyRole::KeySigning, KeyRole::ZoneSigning],
+        };
+        let signers: Vec<DnssecSigner> = roles
+            .iter()
+            .map(|&role| {
+                DnsKey::generate(role)
+                    .unwrap()
+                    .signer(name(origin))
+                    .unwrap()
+            })
+            .collect();
+        Self {
+            dnskey: signers[0].dnskey().clone(),
+            signers,
+        }
     }
 
-    /// The DS record a parent would publish for this key.
-    ///
-    /// Built by hand: `DS::from_key` gets the key tag wrong.
+    /// The DS record a parent would publish for these keys.
     pub fn ds(&self, owner: &str) -> DS {
-        let digest = self
-            .dnskey
-            .to_digest(&name(owner), DigestType::SHA256)
-            .unwrap();
-        DS::new(
-            self.dnskey.calculate_key_tag().unwrap(),
-            ALGORITHM,
-            DigestType::SHA256,
-            digest.as_ref().to_vec(),
-        )
+        DS::from_key(self.dnskey.public_key(), &name(owner), DigestType::SHA256).unwrap()
     }
 
     fn sign(self, zone: Zone, proof: Proof) -> Zone {
         let mut signed = DnsSecZone::new(zone);
         signed.set_nx_proof_kind(Some(proof.into()));
-        signed.add_zone_signing_key(self.signer).unwrap();
+        for signer in self.signers {
+            signed.add_zone_signing_key(signer).unwrap();
+        }
         signed.secure_zone().unwrap();
         signed.as_ref().clone()
     }
@@ -151,7 +158,7 @@ pub fn flat_zone(proof: Proof) -> Zone {
             ("www.example.com.", a(10)),
         ],
     );
-    ZoneKey::generate(ORIGIN).sign(zone, proof)
+    ZoneKeys::generate(ORIGIN, Keys::Combined).sign(zone, proof)
 }
 
 /// The fixture: a signed parent, with a signed child and an unsigned child below it.
@@ -165,8 +172,12 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(proof: Proof) -> Self {
-        let key = ZoneKey::generate(ORIGIN);
-        let child_key = ZoneKey::generate(SECURE);
+        Self::with_keys(proof, Keys::Combined)
+    }
+
+    pub fn with_keys(proof: Proof, keys: Keys) -> Self {
+        let key = ZoneKeys::generate(ORIGIN, keys);
+        let child_key = ZoneKeys::generate(SECURE, keys);
         let child_ds = RData::DNSSEC(DNSSECRData::DS(child_key.ds(SECURE)));
         let dnskey = key.dnskey.clone();
         let ds = key.ds(ORIGIN);
