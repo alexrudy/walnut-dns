@@ -29,7 +29,7 @@ pub(crate) struct Config {
     pub(crate) any_policy: AnyPolicy,
 
     /// How long a TCP or DoT connection may be idle before it is closed, like `"10s"`.
-    #[serde(default = "default_idle_timeout", with = "humantime_serde")]
+    #[serde(default = "default_idle_timeout", with = "walnut_dns::duration")]
     pub(crate) idle_timeout: Duration,
 
     /// Where to serve Prometheus metrics. Off if not set; bind it to a private address.
@@ -128,7 +128,7 @@ pub(crate) struct DnssecSection {
 
     /// How often to look for zones which are due to be signed, like `"5m"`. At most an
     /// hour.
-    #[serde(default = "default_interval", with = "humantime_serde")]
+    #[serde(default = "default_interval", with = "walnut_dns::duration")]
     #[cfg_attr(
         not(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs")),
         allow(dead_code)
@@ -151,7 +151,7 @@ pub(crate) struct RecursionSection {
     allow_unknown_peer: Option<bool>,
 
     /// The longest a single resolution may take, like `"10s"`.
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "walnut_dns::duration::option")]
     timeout: Option<Duration>,
 
     /// The SQLite file for the recursive caches. In memory if not set.

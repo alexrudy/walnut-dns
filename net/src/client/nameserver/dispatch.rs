@@ -96,7 +96,7 @@ pub enum DispatchStrategy {
 pub struct DispatchConfig {
     pub num_concurrent_requests: usize,
     /// Delay before starting the next server. Written like `"150ms"` in config.
-    #[serde(deserialize_with = "humantime_serde::deserialize")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub attempt_delay: Duration,
     pub strategy: DispatchStrategy,
 }

@@ -21,8 +21,6 @@ camino.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
 data-encoding.workspace = true
 future-eyeballs.workspace = true
-humantime = { workspace = true, optional = true }
-humantime-serde.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 futures.workspace = true
 http = { workspace = true, optional = true }
@@ -128,7 +126,6 @@ bundled = ["rusqlite/bundled"]
 cli = [
     "dep:metrics-exporter-prometheus",
     "dep:clap",
-    "dep:humantime",
     "dep:listenfd",
     "dep:governor",
     "tower/limit",

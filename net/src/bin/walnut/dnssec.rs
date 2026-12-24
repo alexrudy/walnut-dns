@@ -15,16 +15,13 @@ use walnut_dns::{
         DnsSecKeyStore, KeyRole, KeyState, MasterKey, SignError, SignReport, StoredKey,
         ZonePersistence, ZoneSigner, immediate, zone_status,
     },
+    duration,
 };
 use walnut_proto::dnssec::rdata::{CDNSKEY, CDS, DS};
 use walnut_proto::dnssec::{DigestType, PublicKey as _};
 use walnut_proto::rr::{Name, ZoneID};
 
 type Result<T = (), E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
-
-fn duration(text: &str) -> Result<Duration, humantime::DurationError> {
-    humantime::parse_duration(text)
-}
 
 /// The `master-key` command.
 pub fn master_key_command() -> clap::Command {
@@ -69,8 +66,8 @@ pub fn command() -> clap::Command {
                 .arg(arg!(--nsec "Deny existence with NSEC (the default)").conflicts_with("nsec3"))
                 .arg(arg!(--nsec3 "Deny existence with NSEC3"))
                 .arg(arg!(--"opt-out" "Leave unsigned delegations out of the NSEC3 chain").requires("nsec3"))
-                .arg(arg!(--"sig-validity" <DURATION> "How long signatures last [default: 14days]").value_parser(duration))
-                .arg(arg!(--"resign-before" <DURATION> "Sign again this long before expiry [default: half the validity]").value_parser(duration)),
+                .arg(arg!(--"sig-validity" <DURATION> "How long signatures last [default: 14days]").value_parser(duration::parse))
+                .arg(arg!(--"resign-before" <DURATION> "Sign again this long before expiry [default: half the validity]").value_parser(duration::parse)),
         )
         .subcommand(
             clap::Command::new("disable")
@@ -125,7 +122,7 @@ pub fn command() -> clap::Command {
                         .arg(arg!(<TAG> "Tag of the new key").value_parser(clap::value_parser!(u16)))
                         .arg(
                             arg!(--"ds-ttl" <DURATION> "How long the parent's old DS may be cached")
-                                .value_parser(duration)
+                                .value_parser(duration::parse)
                                 .default_value("2days"),
                         ),
                 )
@@ -410,8 +407,8 @@ pub async fn run(db: &Path, master_key: Option<&PathBuf>, args: &ArgMatches) -> 
                     println!("DNSSEC: enabled, {proof}");
                     println!(
                         "Signature validity: {}, signed again {} before expiry",
-                        humantime::format_duration(settings.sig_validity),
-                        humantime::format_duration(settings.resign_before)
+                        duration::format(settings.sig_validity),
+                        duration::format(settings.resign_before)
                     );
                 }
                 _ => println!("DNSSEC: disabled"),

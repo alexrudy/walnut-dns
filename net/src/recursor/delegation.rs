@@ -138,13 +138,13 @@ impl Delegation {
 #[serde(default)]
 pub struct DelegationConfig {
     /// Delegations are never cached for less than this.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration")]
     pub min_ttl: Duration,
     /// Delegations are never cached for longer than this.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration")]
     pub max_ttl: Duration,
     /// How long seeded root hints are considered valid.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration")]
     pub root_ttl: Duration,
 }
 
