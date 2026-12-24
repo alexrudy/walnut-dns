@@ -33,6 +33,8 @@ pub mod journal;
 #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
 mod keys;
 #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+mod rollover;
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
 mod signer;
 
 #[cfg(feature = "pool")]

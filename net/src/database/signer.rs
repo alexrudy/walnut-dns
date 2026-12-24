@@ -15,6 +15,7 @@ use walnut_proto::dnssec::rdata::DNSSECRData;
 use walnut_proto::dnssec::{DnsSecError, PublicKey as _};
 use walnut_proto::rr::{Name, RData, RecordType, RrKey, SerialNumber, Zone, ZoneID, ZoneType};
 
+use super::rollover::transitions;
 use super::{
     DnsSecKeyStore, KeyError, KeyProvider, KeyRole, KeyState, StoredKey, ZonePersistence,
     ZoneSettings,
@@ -43,7 +44,7 @@ pub enum SignError {
     Refused(String),
 }
 
-fn refused<T>(why: impl Into<String>) -> Result<T, SignError> {
+pub(super) fn refused<T>(why: impl Into<String>) -> Result<T, SignError> {
     Err(SignError::Refused(why.into()))
 }
 
@@ -132,7 +133,7 @@ pub fn earliest_expiry(zone: &Zone, now: Timestamp) -> Option<Timestamp> {
 }
 
 /// The longest TTL of any record set in the zone.
-fn longest_ttl(zone: &Zone) -> Duration {
+pub(super) fn longest_ttl(zone: &Zone) -> Duration {
     let seconds = Records::records(zone)
         .map(|rrset| u32::from(rrset.ttl()))
         .max()
@@ -206,6 +207,17 @@ impl ZoneSigner {
         };
         if zone.zone_type() != ZoneType::Primary {
             return refused(format!("{} is not a primary zone", zone.name()));
+        }
+
+        // Keys whose time has come change state along with the signatures.
+        for key in transitions(&store.keys(zone.id())?, now, longest_ttl(zone)) {
+            tracing::info!(
+                zone = %zone.name(),
+                tag = key.key_tag,
+                state = %key.state,
+                "signing key changed state"
+            );
+            store.update(&key)?;
         }
 
         let keys = store.keys(zone.id())?;
@@ -344,9 +356,7 @@ impl ZoneSigner {
                 store.generate(id, role, self.provider.as_ref(), now)?;
             }
         } else if split && !active.contains(&KeyRole::ZoneSigning) {
-            return refused(
-                "the zone already has a combined key: add a KSK and a ZSK with `key generate`",
-            );
+            return refused("the zone has a combined key: changing to a split is not supported");
         }
 
         match self.sign(connection, id, now)? {
@@ -380,77 +390,9 @@ impl ZoneSigner {
         Ok(zone.serial())
     }
 
-    /// Add an active key to a zone, and sign it again if it is enabled.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the key cannot be made or the zone signed.
-    pub fn generate_key(
-        &self,
-        connection: &Connection,
-        id: ZoneID,
-        role: KeyRole,
-        now: Timestamp,
-    ) -> Result<StoredKey, SignError> {
-        let key =
-            DnsSecKeyStore::new(connection).generate(id, role, self.provider.as_ref(), now)?;
-        self.sign(connection, id, now)?;
-        Ok(key)
-    }
-
-    /// Stop signing with the key which has this tag, and sign the zone again. The key
-    /// stays in the DNSKEY RRset while its signatures may be cached.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is no such key, if it is the last one which can sign, or
-    /// if the zone cannot be signed.
-    pub fn retire_key(
-        &self,
-        connection: &Connection,
-        id: ZoneID,
-        key_tag: u16,
-        now: Timestamp,
-    ) -> Result<StoredKey, SignError> {
-        let store = DnsSecKeyStore::new(connection);
-        let keys = store.keys(id)?;
-        let mut matching = keys
-            .iter()
-            .filter(|key| key.key_tag == key_tag && key.state != KeyState::Retired);
-        let Some(key) = matching.next() else {
-            return refused(format!("the zone has no key in use with tag {key_tag}"));
-        };
-        if matching.next().is_some() {
-            return refused(format!("more than one key has tag {key_tag}"));
-        }
-
-        let others = || {
-            keys.iter()
-                .filter(|other| other.state == KeyState::Active && other.id != key.id)
-        };
-        if store.settings(id)?.is_some_and(|s| s.enabled) {
-            if others().next().is_none() {
-                return refused("this is the only active key: generate its replacement first");
-            }
-            if key.role != KeyRole::ZoneSigning
-                && others().all(|other| other.role == KeyRole::ZoneSigning)
-            {
-                return refused(
-                    "this is the only key a DS can refer to: generate its replacement first",
-                );
-            }
-        }
-
-        let zone = ZonePersistence::new(connection).get(id)?;
-        let delete_at = now + longest_ttl(&zone) + MAX_RESIGN_INTERVAL;
-        store.retire(&key.id, now, delete_at)?;
-        self.sign(connection, id, now)?;
-
-        let mut retired = key.clone();
-        retired.state = KeyState::Retired;
-        retired.retire_at = Some(now);
-        retired.delete_at = Some(delete_at);
-        Ok(retired)
+    /// The provider which opens the keys.
+    pub(super) fn provider(&self) -> &dyn KeyProvider {
+        self.provider.as_ref()
     }
 
     /// Whether a zone needs signing again: a signature is close to running out, or the
@@ -460,8 +402,11 @@ impl ZoneSigner {
         let Some(settings) = store.settings(zone.id())?.filter(|s| s.enabled) else {
             return Ok(false);
         };
-        let wanted: BTreeSet<_> = store
-            .keys(zone.id())?
+        let keys = store.keys(zone.id())?;
+        if !transitions(&keys, now, longest_ttl(zone)).is_empty() {
+            return Ok(true);
+        }
+        let wanted: BTreeSet<_> = keys
             .iter()
             .filter(|key| key.is_published(now))
             .map(|key| (key.dnskey().flags(), key.public_key.clone()))

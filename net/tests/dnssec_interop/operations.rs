@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
-use walnut_dns::database::{DnsSecKeyStore, MasterKey, ZonePersistence, ZoneSigner, immediate};
+use walnut_dns::database::{
+    DnsSecKeyStore, KeyRole, KeyState, MasterKey, StoredKey, ZonePersistence, ZoneSigner, immediate,
+};
 use walnut_proto::dnssec::rdata::DNSKEY;
 
 use crate::support::{self, ORIGIN, TestServer, name, require};
@@ -69,12 +71,32 @@ impl Installation {
             .await;
     }
 
-    fn dnskey(&self) -> DNSKEY {
+    fn keys(&self) -> Vec<StoredKey> {
         let connection = rusqlite::Connection::open(self.path("zones.db")).unwrap();
         let id = ZonePersistence::new(&connection)
             .ids(&name(ORIGIN))
             .unwrap()[0];
-        DnsSecKeyStore::new(&connection).keys(id).unwrap()[0].dnskey()
+        DnsSecKeyStore::new(&connection).keys(id).unwrap()
+    }
+
+    /// The oldest key, which is the KSK or CSK until it is replaced.
+    fn dnskey(&self) -> DNSKEY {
+        self.keys()[0].dnskey()
+    }
+
+    /// Begin a rollover as if it had been begun a day ago, so that caches have since had
+    /// time to learn the new key. Returns its tag.
+    fn start_rollover_yesterday(&self, role: KeyRole) -> u16 {
+        let key = MasterKey::from_file(&self.path("master.key")).unwrap();
+        let signer = ZoneSigner::new(Arc::new(key));
+        let mut connection = rusqlite::Connection::open(self.path("zones.db")).unwrap();
+        let past = jiff::Timestamp::now() - Duration::from_secs(86400);
+        immediate(&mut connection, |tx| {
+            let id = ZonePersistence::new(tx).ids(&name(ORIGIN))?[0];
+            signer.start_rollover(tx, id, role, past)
+        })
+        .unwrap()
+        .key_tag
     }
 
     /// Sign the zone as if it were thirty days ago.
@@ -190,6 +212,97 @@ async fn an_operated_zone_stays_valid() {
     let (_server, address) = installation.serve(true).await;
     let output = check(&delv, &installation, &address).await.unwrap();
     assert_validated(&output, "192.0.2.11");
+}
+
+/// The key tags which signed `www`, as the server answers now.
+async fn signers(dig: &PathBuf, server: &TestServer) -> Vec<u16> {
+    support::dig(dig, server, &["www.example.com.", "A", "+dnssec"])
+        .await
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            (fields.get(3) == Some(&"RRSIG")).then(|| fields[10].parse().unwrap())
+        })
+        .collect()
+}
+
+/// An installation with a signed zone.
+async fn enabled(options: &[&str]) -> Installation {
+    let installation = Installation {
+        directory: tempfile::tempdir().unwrap(),
+    };
+    let ran = installation.walnut(&["master-key", "master.key"]).await;
+    assert!(ran.success, "{}", ran.output);
+    installation.load("192.0.2.10").await;
+    installation
+        .zone(&[&["dnssec", "enable", ORIGIN], options].concat())
+        .await;
+    installation
+}
+
+/// A validator with either trust anchor accepts the zone while both keys sign, and only
+/// the new one once the old has gone.
+#[tokio::test]
+async fn a_combined_key_rolls_over() {
+    let Some(delv) = require("delv") else {
+        return;
+    };
+    let installation = enabled(&[]).await;
+    let (_server, address) = installation.serve(true).await;
+    let old = installation.dnskey();
+
+    let tag = installation.start_rollover_yesterday(KeyRole::Combined);
+    let new = installation.keys()[1].dnskey();
+    for anchor in [&old, &new] {
+        let Some(output) = support::delv(&delv, &address, anchor, "www.example.com.", "A").await
+        else {
+            return;
+        };
+        assert_validated(&output, "192.0.2.10");
+    }
+
+    installation
+        .zone(&[
+            "dnssec",
+            "key",
+            "ds-published",
+            ORIGIN,
+            &tag.to_string(),
+            "--ds-ttl",
+            "0s",
+        ])
+        .await;
+    assert_eq!(installation.keys()[0].state, KeyState::Retired);
+
+    let output = support::delv(&delv, &address, &new, "www.example.com.", "A")
+        .await
+        .unwrap();
+    assert_validated(&output, "192.0.2.10");
+    let output = support::delv(&delv, &address, &old, "www.example.com.", "A")
+        .await
+        .unwrap();
+    assert!(!output.contains("; fully validated"), "{output}");
+}
+
+/// The server's schedule switches to the new zone signing key by itself.
+#[tokio::test]
+async fn the_server_rolls_a_zone_signing_key_over() {
+    let (Some(delv), Some(dig)) = (require("delv"), require("dig")) else {
+        return;
+    };
+    let installation = enabled(&["--split"]).await;
+    let (_server, address) = installation.serve(true).await;
+    let before = signers(&dig, &address).await;
+    assert_eq!(before.len(), 1);
+
+    let tag = installation.start_rollover_yesterday(KeyRole::ZoneSigning);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    assert_eq!(signers(&dig, &address).await, [tag]);
+    let Some(output) = check(&delv, &installation, &address).await else {
+        return;
+    };
+    assert_validated(&output, "192.0.2.10");
 }
 
 /// The commands which would leave resolvers rejecting the zone ask first.

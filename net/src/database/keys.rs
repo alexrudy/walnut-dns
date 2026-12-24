@@ -305,7 +305,10 @@ pub struct StoredKey {
     pub state: KeyState,
     /// When the key was made.
     pub created_at: Timestamp,
-    /// When a retired key stopped signing.
+    /// When validators can be relied on to have the key. A published key starts signing
+    /// then.
+    pub activate_at: Option<Timestamp>,
+    /// When the key stops, or stopped, signing.
     pub retire_at: Option<Timestamp>,
     /// When the key leaves the DNSKEY RRset.
     pub delete_at: Option<Timestamp>,
@@ -410,6 +413,7 @@ fn key_from_row(row: &Row<'_>) -> rusqlite::Result<StoredKey> {
         public_key: row.get("public_key")?,
         state: KeyState::from_code(row.get("state")?).ok_or_else(|| invalid("state"))?,
         created_at: row.get::<_, SqlTimestamp>("created_at")?.into(),
+        activate_at: time("activate_at")?,
         retire_at: time("retire_at")?,
         delete_at: time("delete_at")?,
         sealed: SealedKey {
@@ -575,26 +579,29 @@ impl<'c> DnsSecKeyStore<'c> {
             public_key,
             state: KeyState::Active,
             created_at: now,
+            activate_at: Some(now),
             retire_at: None,
             delete_at: None,
             sealed,
         })
     }
 
-    /// Stop signing with a key now, and drop it from the DNSKEY RRset at `delete_at`.
+    /// Store a key's state and times. Nothing else about a key changes.
     ///
     /// # Errors
     ///
     /// Returns an error if the database cannot be written.
-    pub fn retire(&self, id: &str, now: Timestamp, delete_at: Timestamp) -> rusqlite::Result<()> {
+    pub fn update(&self, key: &StoredKey) -> rusqlite::Result<()> {
         self.connection.execute(
-            "UPDATE dnssec_key SET state = :state, retire_at = :now, delete_at = :delete_at
+            "UPDATE dnssec_key SET state = :state, activate_at = :activate_at,
+                retire_at = :retire_at, delete_at = :delete_at
              WHERE id = :id",
             named_params! {
-                ":id": id,
-                ":state": KeyState::Retired.code(),
-                ":now": SqlTimestamp::from(now),
-                ":delete_at": SqlTimestamp::from(delete_at),
+                ":id": key.id,
+                ":state": key.state.code(),
+                ":activate_at": key.activate_at.map(SqlTimestamp::from),
+                ":retire_at": key.retire_at.map(SqlTimestamp::from),
+                ":delete_at": key.delete_at.map(SqlTimestamp::from),
             },
         )?;
         Ok(())

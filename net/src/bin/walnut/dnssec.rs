@@ -108,11 +108,33 @@ pub fn command() -> clap::Command {
                 )
                 .subcommand(clap::Command::new("list").about("List the keys").arg(origin_arg()))
                 .subcommand(
+                    clap::Command::new("rollover")
+                        .about("Begin replacing a key with a new one")
+                        .arg(origin_arg())
+                        .arg(
+                            arg!(<ROLE> "Which key to replace")
+                                .value_parser(clap::builder::PossibleValuesParser::new([
+                                    "csk", "ksk", "zsk",
+                                ])),
+                        ),
+                )
+                .subcommand(
+                    clap::Command::new("ds-published")
+                        .about("Say that the parent publishes the DS of a new KSK or CSK, and no longer only the old one")
+                        .arg(origin_arg())
+                        .arg(arg!(<TAG> "Tag of the new key").value_parser(clap::value_parser!(u16)))
+                        .arg(
+                            arg!(--"ds-ttl" <DURATION> "How long the parent's old DS may be cached")
+                                .value_parser(duration)
+                                .default_value("2days"),
+                        ),
+                )
+                .subcommand(
                     clap::Command::new("retire")
                         .about("Stop signing with a key")
                         .arg(origin_arg())
                         .arg(arg!(<TAG> "Key tag").value_parser(clap::value_parser!(u16)))
-                        .arg(arg!(--yes "The parent's DS record refers to another key")),
+                        .arg(arg!(--yes "Retire it now, though validators may still need it")),
                 ),
         )
 }
@@ -148,7 +170,15 @@ fn signed(name: &Name, report: &SignReport) {
     );
 }
 
-/// The keys a parent should publish DS records for.
+fn role_arg(text: &str) -> KeyRole {
+    match text {
+        "ksk" => KeyRole::KeySigning,
+        "zsk" => KeyRole::ZoneSigning,
+        _ => KeyRole::Combined,
+    }
+}
+
+/// The keys a parent's DS may refer to.
 fn entry_points(keys: &[StoredKey]) -> impl Iterator<Item = &StoredKey> {
     keys.iter()
         .filter(|key| key.role != KeyRole::ZoneSigning && key.state != KeyState::Retired)
@@ -173,8 +203,11 @@ fn print_keys(keys: &[StoredKey]) {
             key.state,
             key.created_at
         );
-        if let Some(delete_at) = key.delete_at {
-            line.push_str(&format!("  published until {delete_at}"));
+        match (key.state, key.activate_at, key.retire_at, key.delete_at) {
+            (KeyState::Published, Some(at), ..) => line.push_str(&format!("  signs from {at}")),
+            (KeyState::Active, _, Some(at), _) => line.push_str(&format!("  retires {at}")),
+            (KeyState::Retired, .., Some(at)) => line.push_str(&format!("  published until {at}")),
+            _ => {}
         }
         println!("{line}");
     }
@@ -182,7 +215,8 @@ fn print_keys(keys: &[StoredKey]) {
 
 fn print_ds(name: &Name, keys: &[StoredKey]) -> Result {
     let mut any = false;
-    for key in entry_points(keys) {
+    // A key on its way out should not get a new DS.
+    for key in entry_points(keys).filter(|key| key.retire_at.is_none()) {
         any = true;
         let public = key.public();
         let ds = DS::from_key(&public, name, DigestType::SHA256)?;
@@ -222,15 +256,11 @@ pub async fn run(db: &Path, master_key: Option<&PathBuf>, args: &ArgMatches) -> 
         match command {
             "generate" => {
                 let signer = signer(master_key)?;
-                let role = match matches
-                    .get_one::<String>("role")
-                    .expect("role has a default")
-                    .as_str()
-                {
-                    "ksk" => KeyRole::KeySigning,
-                    "zsk" => KeyRole::ZoneSigning,
-                    _ => KeyRole::Combined,
-                };
+                let role = role_arg(
+                    matches
+                        .get_one::<String>("role")
+                        .expect("role has a default"),
+                );
                 let key = immediate(&mut connection, |tx| {
                     signer.generate_key(tx, find_zone(tx, name)?, role, now)
                 })?;
@@ -239,6 +269,51 @@ pub async fn run(db: &Path, master_key: Option<&PathBuf>, args: &ArgMatches) -> 
             "list" => {
                 let id = find_zone(&connection, name)?;
                 print_keys(&DnsSecKeyStore::new(&connection).keys(id)?);
+            }
+            "rollover" => {
+                let signer = signer(master_key)?;
+                let role = role_arg(matches.get_one::<String>("ROLE").expect("ROLE is required"));
+                let key = immediate(&mut connection, |tx| {
+                    signer.start_rollover(tx, find_zone(tx, name)?, role, now)
+                })?;
+                let ready = key.activate_at.unwrap_or(now);
+                if key.role == KeyRole::ZoneSigning {
+                    println!(
+                        "Published new zsk {}. The server signs with it from {ready}, \
+                         and removes the old key later",
+                        key.key_tag
+                    );
+                } else {
+                    println!(
+                        "New {} {} signs beside the old one. Wait until {ready}, when caches \
+                         have it, then replace the DS at the parent with these:",
+                        role_name(key.role),
+                        key.key_tag
+                    );
+                    print_ds(name, std::slice::from_ref(&key))?;
+                    println!(
+                        "Once the parent serves the new DS, run:\n  \
+                         walnut zone dnssec key ds-published {name} {}",
+                        key.key_tag
+                    );
+                }
+            }
+            "ds-published" => {
+                let tag = *matches.get_one::<u16>("TAG").expect("TAG is required");
+                let ds_ttl = *matches
+                    .get_one::<Duration>("ds-ttl")
+                    .expect("ds-ttl has a default");
+                let signer = signer(master_key)?;
+                let retiring = immediate(&mut connection, |tx| {
+                    signer.ds_published(tx, find_zone(tx, name)?, tag, ds_ttl, now)
+                })?;
+                for key in retiring {
+                    println!(
+                        "Key {} is removed from {}",
+                        key.key_tag,
+                        key.retire_at.unwrap_or(now)
+                    );
+                }
             }
             "retire" => {
                 let tag = *matches.get_one::<u16>("TAG").expect("TAG is required");
@@ -251,12 +326,12 @@ pub async fn run(db: &Path, master_key: Option<&PathBuf>, args: &ArgMatches) -> 
                     if referred_to && !yes {
                         return Err(SignError::Refused(
                             "a DS record may refer to this key, and resolvers would reject \
-                             the zone. Publish the DS of its replacement (`dnssec ds`), wait \
-                             for the old DS to expire from caches, then pass --yes"
+                             the zone. Use `key rollover` and `key ds-published`, or pass \
+                             --yes if the parent already publishes another key's DS"
                                 .into(),
                         ));
                     }
-                    signer.retire_key(tx, id, tag, now)
+                    signer.retire_key(tx, id, tag, yes, now)
                 })?;
                 println!("Retired key {}", key.key_tag);
             }

@@ -1,8 +1,8 @@
 # DNSSEC plan: authoritative, pre-signed zones
 
-Status: Phases 0 to 4 are implemented, apart from the admin API's use of the signer; the
-CI job for the interop harness has not run yet. Phase 5 is proposed. Operating
-instructions are in [dnssec.md](dnssec.md).
+Status: Phases 0 to 5 are implemented, apart from the admin API's use of the signer; the
+CI job for the interop harness has not run yet. Operating instructions are in
+[dnssec.md](dnssec.md).
 
 ## Scope
 
@@ -309,13 +309,19 @@ Differences from the plan below:
 through the CLI/API, and see a validating resolver (`delv`) keep working with no
 manual signing step, including after the original signatures would have expired.
 
-### Phase 5 - Key rollover (M, can follow later)
+### Phase 5 - Key rollover
 
-- CSK and KSK: double-DS or double-signature rollover; requires operator action at the
-  registrar, driven by `dnssec ds` and a state in `dnssec_key.state`.
-- ZSK (split mode only): pre-publish rollover (publish the new DNSKEY, wait, switch
-  signing, retire the old key, remove after TTLs).
-- Timing is driven by the `activate_at` / `retire_at` / `delete_at` columns.
+Implemented in `net/src/database/rollover.rs`.
+
+- CSK and KSK: double-signature rollover
+  ([RFC 6781 section 4.1.2](https://datatracker.ietf.org/doc/html/rfc6781#section-4.1.2)).
+  `dnssec key rollover` adds the new key, the operator replaces the DS at the parent, and
+  `dnssec key ds-published` schedules removal of the old key.
+- ZSK (split mode only): pre-publish rollover, run by the signing schedule.
+- `activate_at` is when validators can be relied on to have a key, `retire_at` when it
+  stops signing and `delete_at` when it is unpublished. No schema change was needed.
+- Rollover to another algorithm, or between a combined key and split keys, is not
+  supported. Nothing starts a rollover on a timer.
 
 ## Dynamic update
 

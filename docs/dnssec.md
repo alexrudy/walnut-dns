@@ -41,7 +41,7 @@ out. Build both binaries with `--features cli,dnssec-ring` (or `dnssec-aws-lc-rs
   `walnut_dnssec_signature_expiry_seconds` and `walnut_dnssec_signings_total`; alert when
   the first is less than a few days ahead, or the second reports errors.
 - **Other commands:** `dnssec ds` prints DS, CDS and CDNSKEY records again, `dnssec sign`
-  signs now, and `dnssec key list|generate|retire` manages keys.
+  signs now, and `dnssec key list|rollover|generate|retire` manages keys (see below).
 
 ## Settings
 
@@ -56,12 +56,48 @@ out. Build both binaries with `--features cli,dnssec-ring` (or `dnssec-aws-lc-rs
 
 `--resign-before` must exceed the longest TTL in the zone by more than an hour.
 
-## Stopping, and changing keys
+## Changing keys
+
+Keys are replaced without a break in validation: a new key is published before anything
+depends on it, and the old one stays until nothing cached needs it. Start with:
+
+```sh
+walnut zone --db zones.db --master-key-file /etc/walnut/master.key \
+    dnssec key rollover example.com. <csk|ksk|zsk>
+```
+
+`dnssec key list` shows when each key starts and stops signing. Caches are assumed to have
+a change after the longest TTL in the zone plus an hour.
+
+**A zone signing key** needs nothing more. The new key is published, `walnut-server` signs
+with it once caches have it, and removes the old one once its signatures have left them.
+This needs the server's `[dnssec]` schedule to be running.
+
+**A key signing key or combined key** is one the parent's DS refers to, so it takes your
+help. Both keys sign from the start.
+
+1. Wait until the time the command printed.
+2. At the parent, replace the old DS with the new one.
+3. When every one of the parent's servers answers with the new DS, run:
+
+   ```sh
+   walnut zone --db zones.db --master-key-file /etc/walnut/master.key \
+       dnssec key ds-published example.com. <new tag> --ds-ttl 2days
+   ```
+
+   `--ds-ttl` is the TTL of the parent's DS record. The old key is removed that long
+   afterwards. Do not run this early: the zone would stop validating.
+
+To abandon a rollover before changing the parent's DS, retire the new key:
+`dnssec key retire <zone> <new tag> --yes`.
+
+If a key is compromised, roll it over, then `dnssec key retire <zone> <old tag> --yes`
+once its replacement is usable. `--yes` does not wait for caches, so some resolvers may
+reject the zone for a while; for a KSK or CSK, the parent must already publish the new DS.
+
+Changing the algorithm, or between a combined key and split keys, is not supported.
+
+## Turning DNSSEC off
 
 Remove the DS record at the parent and wait for it to leave caches **before** running
 `dnssec disable <zone> --yes`. The keys are kept, so enabling again gives the same DS.
-
-Key rollover is not automated yet. To replace the key a DS refers to: `dnssec key
-generate`, add the new DS at the parent beside the old one, wait for the old DS set to
-expire from caches, then `dnssec key retire <zone> <tag> --yes`. A retired key stays in the
-DNSKEY RRset until signatures made with it have expired from caches.
