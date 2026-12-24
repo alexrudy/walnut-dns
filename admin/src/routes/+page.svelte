@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import NewZoneForm from '#lib/components/NewZoneForm.svelte';
 	import StatusBadge from '#lib/components/StatusBadge.svelte';
 	import ToggleStatusForm from '#lib/components/ToggleStatusForm.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
+
+	let creating = $state(false);
 </script>
 
 <svelte:head>
@@ -12,7 +15,7 @@
 </svelte:head>
 
 <div class="mb-4 flex items-center justify-between gap-4">
-	<h1 class="text-2xl font-semibold">Zones</h1>
+	<h1 class="mr-auto text-2xl font-semibold">Zones</h1>
 
 	<!-- A GET form, so the search lives in the URL. -->
 	<form method="GET" role="search" data-sveltekit-keepfocus>
@@ -26,7 +29,19 @@
 			class="w-64 rounded-md border-gray-300 text-sm dark:border-gray-700"
 		/>
 	</form>
+	<button
+		type="button"
+		onclick={() => (creating = true)}
+		disabled={creating}
+		class="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm font-medium hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:bg-gray-900 dark:hover:bg-gray-800"
+	>
+		New zone
+	</button>
 </div>
+
+{#if creating}
+	<NewZoneForm oncancel={() => (creating = false)} />
+{/if}
 
 <div
 	class="overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900"

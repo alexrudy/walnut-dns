@@ -20,6 +20,7 @@ pub mod cache;
 pub mod delegation;
 #[cfg(feature = "__dnssec")]
 pub mod dnssec;
+pub mod inspect;
 pub mod journal;
 
 #[cfg(feature = "pool")]

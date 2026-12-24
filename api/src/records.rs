@@ -78,7 +78,7 @@ fn conflict(message: impl Into<String>) -> Rejection {
 }
 
 /// Zone file representation of record data.
-fn to_text(rdata: &RData) -> String {
+pub(crate) fn to_text(rdata: &RData) -> String {
     match rdata {
         // `Display` runs the strings together, so quote each one.
         RData::TXT(txt) => txt
