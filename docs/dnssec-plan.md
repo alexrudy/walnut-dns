@@ -1,6 +1,7 @@
 # DNSSEC plan: authoritative, pre-signed zones
 
-Status: Phase 0 is implemented. Phases 1 to 5 are proposed.
+Status: Phases 0 and 1 are implemented; the Phase 1 CI job has not run yet. Phases 2
+to 5 are proposed.
 
 ## Scope
 
@@ -191,24 +192,30 @@ Files: `net/src/database/{mod,zone,record}.rs`, `net/src/bin/walnut/zone.rs`,
 current signature per RRset and signing key, and that replacing or reloading a zone
 keeps rows which reference it.
 
-### Phase 1 - Interop harness (S-M)
+### Phase 1 - Interop harness (S-M) - done
 
-Build the validator before the features, so every later phase is checked against an
-independent implementation, not against our own parsing.
+Checks our signed zones against independent implementations, not against our own
+parsing. Files: `net/tests/dnssec_interop/`, and the `dnssec` job in CI.
 
 - A fixture zone covering: apex, a plain host, a wildcard, an empty non-terminal, a
-  secure delegation (with DS), an insecure delegation (no DS), glue, a CNAME.
-- Zone checks: BIND `dnssec-verify` or `ldns-verify-zone` on an AXFR of the zone.
-- Answer checks: `delv` with the zone's DS/DNSKEY as a trust anchor against the
-  running server.
-- Referral checks: a real validating resolver, such as Unbound with a stub zone.
-  `delv` does not follow referrals from an authoritative-only server.
-- Helpers skip when a tool is missing locally, but **fail in CI**, so a missing tool
-  cannot pass unnoticed. CI installs the tools (likely a dedicated job).
-- Record the current failures as `#[ignore]`d tests that later phases un-ignore.
+  secure delegation (with DS), an insecure delegation (no DS), glue, a CNAME. It is
+  served from SQLite, with both NSEC and NSEC3.
+- Zone checks: BIND `dnssec-verify` and `ldns-verify-zone` on an AXFR of the zone.
+- Answer checks: `delv` with the zone's DNSKEY as a trust anchor. Apple's `delv`
+  cannot do ECDSA; use the one from Homebrew's `bind`.
+- Resolver checks: `unbound-host`, with the DS as its trust anchor and the parent and
+  children on separate servers.
+- Referral checks: the record types in the authority section, from `dig`. A resolver
+  cannot follow a referral to a server which is not on port 53, so no independent
+  validator sees our referrals; it fetches DS with a query of its own.
+- A missing tool skips the test locally and **fails it in CI**.
+- Known failures are `#[ignore]`d, labelled with the phase which fixes them. That
+  phase removes the `ignore`.
 
 **Done when:** the harness runs against a signed zone loaded from SQLite and reports
-its known failures.
+its known failures. The expected results of the ignored tests were checked by hand
+against the same zone signed and served by BIND 9.20. Outstanding: confirm that the CI
+job passes.
 
 ### Phase 2 - Signing correctness (M)
 
@@ -232,9 +239,12 @@ Files: `net/src/authority/dnssec/mod.rs`, `proto/src/dnssec/*`.
 - **NSEC3 defaults per RFC 9276:** 0 additional iterations, empty salt, opt-out off.
   NSEC3PARAM kept in sync. (NSEC remains the default.)
 - SOA serial handling: one bump per signing run, then signed with the new serial.
+- **Fix `DS::from_key`,** which computes the key tag over the public key alone, not the
+  DNSKEY RDATA (RFC 4034 appendix B). Its DS records do not match their keys.
 
-**Done when:** `dnssec-verify` / `ldns-verify-zone` pass on an AXFR of the fixture
-zone, for both NSEC and NSEC3.
+**Done when:** `dnssec-verify` and `ldns-verify-zone` both pass on an AXFR of the
+fixture zone, for both NSEC and NSEC3. `dnssec-verify` alone is not enough: it accepts
+signed glue.
 
 ### Phase 3 - Serve it correctly (M-L)
 
