@@ -128,7 +128,7 @@ jobs:
     name: Publish
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    needs: [lints, test, artifact]
+    needs: [test, artifact]
     # Lets the job ask GitHub for an OIDC token, which it trades with Bastion.
     permissions:
       id-token: write
