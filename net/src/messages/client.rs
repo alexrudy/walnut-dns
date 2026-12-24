@@ -614,6 +614,75 @@ impl NegativeType {
     }
 }
 
+/// The protocol on which a NameServer should be communicated with
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum Protocol {
+    /// UDP is the traditional DNS port, this is generally the correct choice
+    Udp,
+    /// TCP can be used for large queries, but not all NameServers support it
+    Tcp,
+    /// Tls for DNS over TLS
+    #[cfg(feature = "tls")]
+    Tls,
+    /// Https for DNS over HTTPS
+    #[cfg(feature = "http")]
+    Https,
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let protocol = match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            #[cfg(feature = "tls")]
+            Self::Tls => "tls",
+            #[cfg(feature = "http")]
+            Self::Https => "https",
+        };
+
+        f.write_str(protocol)
+    }
+}
+
+impl Protocol {
+    /// Returns true if this is a datagram oriented protocol, e.g. UDP
+    pub fn is_datagram(self) -> bool {
+        match self {
+            Self::Udp => true,
+            Self::Tcp => false,
+            #[cfg(feature = "tls")]
+            Self::Tls => false,
+            #[cfg(feature = "http")]
+            Self::Https => false,
+        }
+    }
+
+    /// Returns true if this is a stream oriented protocol, e.g. TCP
+    pub fn is_stream(self) -> bool {
+        !self.is_datagram()
+    }
+
+    /// Is this an encrypted protocol, i.e. TLS or HTTPS
+    pub fn is_encrypted(self) -> bool {
+        match self {
+            Self::Udp => false,
+            Self::Tcp => false,
+            #[cfg(feature = "tls")]
+            Self::Tls => true,
+            #[cfg(feature = "http")]
+            Self::Https => true,
+        }
+    }
+}
+
+impl Default for Protocol {
+    /// Default protocol should be UDP, which is supported by all DNS servers
+    fn default() -> Self {
+        Self::Udp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use walnut_proto::op::{Message, Query, ResponseCode};
@@ -877,74 +946,5 @@ mod tests {
         let response = DnsResponse::from_message(message).unwrap();
 
         assert!(response.contains_answer());
-    }
-}
-
-/// The protocol on which a NameServer should be communicated with
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum Protocol {
-    /// UDP is the traditional DNS port, this is generally the correct choice
-    Udp,
-    /// TCP can be used for large queries, but not all NameServers support it
-    Tcp,
-    /// Tls for DNS over TLS
-    #[cfg(feature = "tls")]
-    Tls,
-    /// Https for DNS over HTTPS
-    #[cfg(feature = "http")]
-    Https,
-}
-
-impl fmt::Display for Protocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let protocol = match self {
-            Self::Udp => "udp",
-            Self::Tcp => "tcp",
-            #[cfg(feature = "tls")]
-            Self::Tls => "tls",
-            #[cfg(feature = "http")]
-            Self::Https => "https",
-        };
-
-        f.write_str(protocol)
-    }
-}
-
-impl Protocol {
-    /// Returns true if this is a datagram oriented protocol, e.g. UDP
-    pub fn is_datagram(self) -> bool {
-        match self {
-            Self::Udp => true,
-            Self::Tcp => false,
-            #[cfg(feature = "tls")]
-            Self::Tls => false,
-            #[cfg(feature = "http")]
-            Self::Https => false,
-        }
-    }
-
-    /// Returns true if this is a stream oriented protocol, e.g. TCP
-    pub fn is_stream(self) -> bool {
-        !self.is_datagram()
-    }
-
-    /// Is this an encrypted protocol, i.e. TLS or HTTPS
-    pub fn is_encrypted(self) -> bool {
-        match self {
-            Self::Udp => false,
-            Self::Tcp => false,
-            #[cfg(feature = "tls")]
-            Self::Tls => true,
-            #[cfg(feature = "http")]
-            Self::Https => true,
-        }
-    }
-}
-
-impl Default for Protocol {
-    /// Default protocol should be UDP, which is supported by all DNS servers
-    fn default() -> Self {
-        Self::Udp
     }
 }

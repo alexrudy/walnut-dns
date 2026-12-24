@@ -10,13 +10,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  versions:
+    name: Determine toolchain versions
+    runs-on: ubuntu-latest
+    outputs:
+      stable: ${{ steps.stable.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read pinned stable version
+        id: stable
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    needs: versions
+    # Only the pinned toolchain gates; beta and nightly are early warnings.
+    continue-on-error: ${{ contains(fromJSON('["beta", "nightly"]'), matrix.rust) }}
+    env:
+      # Otherwise rust-toolchain.toml overrides the matrix.
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     strategy:
       matrix:
         rust:
-          - stable
+          - "${{ needs.versions.outputs.stable }}"
           - beta
           - nightly
         features:
@@ -48,10 +68,12 @@ jobs:
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.versions.outputs.stable }}
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -59,10 +81,12 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.versions.outputs.stable }}
           components: clippy
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -70,9 +94,12 @@ jobs:
   docs:
     name: Documentation
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.versions.outputs.stable }}
 
       - name: Check documentation
         run: cargo doc --no-deps --all-features
@@ -83,9 +110,12 @@ jobs:
   security:
     name: Security Audit
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.versions.outputs.stable }}
 
       - name: Run cargo deny
         uses: EmbarkStudios/cargo-deny-action@v2
@@ -95,6 +125,8 @@ jobs:
   msrv:
     name: Minimum Supported Rust Version
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.95"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -107,6 +139,7 @@ jobs:
   artifact:
     name: Build binary
     runs-on: ubuntu-latest
+    needs: versions
     strategy:
       matrix:
         binary:
@@ -114,7 +147,9 @@ jobs:
           - walnut
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.versions.outputs.stable }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p walnut-dns --features cli --bin ${{ matrix.binary }}
       - uses: actions/upload-artifact@v7
