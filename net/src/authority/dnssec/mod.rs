@@ -72,6 +72,7 @@ pub struct DnsSecZone<Z> {
     //   may not support dynamic updates to register the new key... Hickory DNS will provide support
     //   for this, in some form, perhaps alternate root zones...
     secure_keys: Vec<DnssecSigner>,
+    published_keys: Vec<DNSKEY>,
     tsig_signers: Vec<TSigner>,
     journal: Option<Arc<dyn Journal<Self> + Send + Sync + 'static>>,
 }
@@ -137,6 +138,7 @@ where
             allow_update: false,
             is_dnssec_enabled: true,
             secure_keys: Vec::new(),
+            published_keys: Vec::new(),
             tsig_signers: Vec::new(),
             journal: None,
         }
@@ -340,6 +342,18 @@ where
         self.zone.upsert(dnskey, serial)?;
         self.secure_keys.push(signer);
         Ok(())
+    }
+
+    /// Publish a key in the DNSKEY RRset without signing with it: one which is about to
+    /// be used, or whose signatures may still be cached. It appears when the zone is next
+    /// signed.
+    pub fn add_published_key(&mut self, dnskey: DNSKEY) {
+        self.published_keys.push(dnskey);
+    }
+
+    /// Give back the wrapped zone.
+    pub fn into_inner(self) -> Z {
+        self.zone
     }
 }
 

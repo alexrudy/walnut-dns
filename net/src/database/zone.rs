@@ -167,6 +167,15 @@ impl<'c> ZonePersistence<'c> {
         .collect()
     }
 
+    /// Whether DNSSEC signing is enabled for this zone.
+    pub fn is_signed_here(&self, id: ZoneID) -> rusqlite::Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM zone_dnssec WHERE zone_id = :zone_id AND enabled)",
+            named_params! { ":zone_id": id },
+            |row| row.get(0),
+        )
+    }
+
     /// Delete a zone by ID
     #[tracing::instrument(skip_all, fields(zone=%id), level = "trace")]
     pub fn delete(&self, id: ZoneID) -> rusqlite::Result<usize> {

@@ -11,8 +11,17 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 
 #[cfg(feature = "__dnssec")]
-pub use self::dnssec::{DEFAULT_SIG_VALIDITY, DnsKey, DnsSecStore, KeyRole};
+pub use self::dnssec::{DEFAULT_SIG_VALIDITY, DnsKey, KeyRole};
 use self::journal::SqliteJournal;
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+pub use self::keys::{
+    DnsSecKeyStore, KeyError, KeyProvider, KeyState, MasterKey, SealedKey, StoredKey, ZoneSettings,
+};
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+pub use self::signer::{
+    MAX_RESIGN_INTERVAL, SignError, SignReport, ZoneCheck, ZoneSigner, ZoneStatusReport,
+    earliest_expiry, immediate, zone_status,
+};
 use crate::catalog::{CatalogError, CatalogManager, CatalogStore};
 use walnut_proto::rr::{Name, Zone, ZoneID};
 
@@ -21,6 +30,10 @@ pub mod delegation;
 #[cfg(feature = "__dnssec")]
 pub mod dnssec;
 pub mod journal;
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+mod keys;
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+mod signer;
 
 #[cfg(feature = "pool")]
 pub type Error = bb8::RunError<rusqlite::Error>;
@@ -42,12 +55,13 @@ pub use self::record::RecordPersistence;
 pub use self::zone::ZonePersistence;
 pub use walnut_proto::serialize::sqlite::FromRow;
 
-pub(crate) const MONARCH: StaticMonarchConfiguration<2> = StaticMonarchConfiguration {
+pub(crate) const MONARCH: StaticMonarchConfiguration<3> = StaticMonarchConfiguration {
     name: "walnut",
     enable_foreign_keys: true,
     migrations: [
         include_str!("../migrations/01.zone.sql"),
         include_str!("../migrations/02.delegation.sql"),
+        include_str!("../migrations/03.dnssec.sql"),
     ],
 };
 
@@ -353,7 +367,8 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the zone cannot be stored.
+    /// Returns an error if the zone cannot be stored, or if the stored zone has DNSSEC
+    /// enabled: storing it unsigned would break validation, so use a `ZoneSigner`.
     #[tracing::instrument(skip_all, fields(zone=%zone.name()), level = "debug")]
     pub async fn load(&self, mut zone: Zone) -> Result<ZoneID, CatalogError> {
         let mut conn = self.manager.get().await?;
@@ -364,6 +379,11 @@ impl SqliteStore {
             let name = zone.name().clone();
             if let Some(&id) = zx.ids(&name)?.first() {
                 zone.meta.id = id;
+            }
+            if zx.is_signed_here(zone.id())? {
+                return Err(CatalogError::new(format!(
+                    "zone {name} has DNSSEC enabled, and must be signed as it is loaded"
+                )));
             }
             zx.replace(&name, &[&zone])?;
             tx.commit()?;

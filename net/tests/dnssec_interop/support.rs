@@ -246,6 +246,15 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    /// A server which something else is running.
+    #[cfg(feature = "cli")]
+    pub fn external(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            tasks: Vec::new(),
+        }
+    }
+
     pub async fn start(zones: &[&Zone]) -> Self {
         let store = SqliteStore::new_in_memory().await.unwrap();
         for zone in zones {

@@ -58,6 +58,7 @@ tinyvec = { version = "1", features = ["alloc", "serde"] }
 tokio = "1"
 tokio-util = { version = "0.7.19", features = ["codec", "net"] }
 toml_edit = { version = "0.23.10", features = ["serde"] }
+humantime = "2"
 humantime-serde = "1"
 tower = { version = "0.5", features = ["util"]}
 tower-http = { version = "0.7.0", features = ["trace"] }

@@ -188,8 +188,18 @@ where
     ///
     /// Returns an error if signing fails, or if the zone is signed but there are no keys
     /// to sign it with. After an error, the zone may be partly signed.
-    #[tracing::instrument(skip_all, level = "trace")]
     pub fn secure_zone(&mut self) -> DnsSecResult<()> {
+        self.secure_zone_at(Timestamp::now())
+    }
+
+    /// [`secure_zone`](Self::secure_zone), with signatures made as of `now`: they start
+    /// an hour before it, and run out a signature validity period after it.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`secure_zone`](Self::secure_zone).
+    #[tracing::instrument(skip_all, level = "trace")]
+    pub fn secure_zone_at(&mut self, now: Timestamp) -> DnsSecResult<()> {
         if !self.is_dnssec_enabled {
             self.unsign();
             self.zone.increment_soa_serial();
@@ -223,7 +233,7 @@ where
             None => (),
         }
 
-        self.sign_zone()
+        self.sign_zone(now)
     }
 
     fn has_dnskey(&self) -> bool {
@@ -260,8 +270,10 @@ where
         let records: Vec<Record> = self
             .secure_keys
             .iter()
-            .map(|signer| {
-                let dnskey: DNSKEY = signer.dnskey().clone();
+            .map(|signer| signer.dnskey())
+            .chain(&self.published_keys)
+            .map(|dnskey| {
+                let dnskey: DNSKEY = dnskey.clone();
                 Record::from_rdata(
                     self.zone.origin().clone(),
                     ttl,
@@ -376,9 +388,8 @@ where
         self.add_records(records)
     }
 
-    fn sign_zone(&mut self) -> DnsSecResult<()> {
+    fn sign_zone(&mut self, now: Timestamp) -> DnsSecResult<()> {
         let cuts = Cuts::find(&self.zone);
-        let now = Timestamp::now();
 
         // `records_mut` borrows the whole zone, so sign copies and put them back.
         let signed = self

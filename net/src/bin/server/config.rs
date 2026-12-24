@@ -48,6 +48,9 @@ pub(crate) struct Config {
     /// What clients may use. Nothing is limited unless set.
     #[serde(default)]
     pub(crate) limits: LimitsSection,
+
+    /// Keep signed zones signed. Without this table their signatures run out.
+    pub(crate) dnssec: Option<DnssecSection>,
 }
 
 /// The `[limits]` table. Each limit is off unless set, but for `pipelined_queries`.
@@ -110,6 +113,31 @@ pub(crate) struct DotSection {
 
     /// PEM file holding the private key of the certificate.
     pub(crate) key: PathBuf,
+}
+
+/// The `[dnssec]` table.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DnssecSection {
+    /// The master key which encrypts the signing keys in the database.
+    #[cfg_attr(
+        not(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs")),
+        allow(dead_code)
+    )]
+    pub(crate) master_key_file: PathBuf,
+
+    /// How often to look for zones which are due to be signed, like `"5m"`. At most an
+    /// hour.
+    #[serde(default = "default_interval", with = "humantime_serde")]
+    #[cfg_attr(
+        not(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs")),
+        allow(dead_code)
+    )]
+    pub(crate) interval: Duration,
+}
+
+fn default_interval() -> Duration {
+    Duration::from_secs(60)
 }
 
 /// The `[recursion]` table. What is left out takes the [`RecursionConfig`] default.
@@ -201,6 +229,9 @@ impl Config {
             dot.certificate = directory.join(&dot.certificate);
             dot.key = directory.join(&dot.key);
         }
+        if let Some(dnssec) = config.dnssec.as_mut() {
+            dnssec.master_key_file = directory.join(&dnssec.master_key_file);
+        }
         Ok(config)
     }
 }
@@ -277,6 +308,16 @@ mod tests {
         assert_eq!(policy.allow, ["192.168.0.0/16".parse::<IpNet>().unwrap()]);
         assert!(policy.allow_unknown_peer);
         assert_eq!(policy.timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn dnssec_table_takes_a_default_interval() {
+        let config =
+            parse("database = \"zones.db\"\n[dnssec]\nmaster_key_file = \"master.key\"").unwrap();
+        let dnssec = config.dnssec.unwrap();
+        assert_eq!(dnssec.master_key_file, Path::new("/etc/walnut/master.key"));
+        assert_eq!(dnssec.interval, default_interval());
+        assert!(parse("database = \"a\"\n[dnssec]").is_err());
     }
 
     #[test]

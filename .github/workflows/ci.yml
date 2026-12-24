@@ -80,7 +80,7 @@ jobs:
           sudo apt-get install -y bind9-dnsutils bind9-utils ldnsutils unbound-host
 
       - name: Run tests
-        run: cargo test --features=dnssec-ring
+        run: cargo test --features=dnssec-ring,cli
 
   fmt:
     name: Rustfmt

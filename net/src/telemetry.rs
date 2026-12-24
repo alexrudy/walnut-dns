@@ -110,6 +110,12 @@ pub const RECURSIVE_FALLBACK: &str = "walnut_recursive_fallback_total";
 /// `connections`, `connections_per_client`) and `transport`.
 pub const SERVER_LIMITED: &str = "walnut_server_limited_total";
 
+/// When the first signature of a signed zone runs out, in seconds since 1970. Label
+/// `zone`. Alert when this gets close to the current time.
+pub const DNSSEC_SIGNATURE_EXPIRY: &str = "walnut_dnssec_signature_expiry_seconds";
+/// Zones signed by the schedule. Labels `zone` and `result`: `ok`, `error`.
+pub const DNSSEC_SIGNINGS: &str = "walnut_dnssec_signings_total";
+
 /// The label for a transport.
 pub(crate) fn transport(protocol: Protocol) -> &'static str {
     match protocol {
@@ -159,6 +165,11 @@ pub const COUNT_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32
 /// installing it.
 pub fn describe() {
     describe_counter!(SERVER_LIMITED, "Turned away by a server limit");
+    metrics::describe_gauge!(
+        DNSSEC_SIGNATURE_EXPIRY,
+        "When the first signature of a zone runs out, as a Unix time"
+    );
+    describe_counter!(DNSSEC_SIGNINGS, "Scheduled signings of zones, by result");
     describe_counter!(RESOLUTIONS, "Completed recursive resolutions, by result");
     describe_counter!(RESOLUTION_FAILURES, "Failed resolutions, by reason");
     describe_histogram!(

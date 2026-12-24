@@ -1,7 +1,8 @@
 # DNSSEC plan: authoritative, pre-signed zones
 
-Status: Phases 0 to 3 are implemented; the CI job for the interop harness has not run
-yet. Phases 4 and 5 are proposed.
+Status: Phases 0 to 4 are implemented, apart from the admin API's use of the signer; the
+CI job for the interop harness has not run yet. Phase 5 is proposed. Operating
+instructions are in [dnssec.md](dnssec.md).
 
 ## Scope
 
@@ -31,22 +32,17 @@ alongside the ordinary records, and the server serves it from there.
 A CSK is BIND's default policy with ECDSA P-256, and has only one rollover
 procedure to build and operate.
 
-Open decision: where the master key that encrypts the stored private keys comes
-from (see [Key storage](#key-storage)).
+The master key that encrypts the stored private keys is read from a file (see
+[Key storage](#key-storage)).
 
 ## Current state
 
 Verified by reading the code. The first point was also checked with a compile
 probe.
 
-- **`DnsSecZone` can be served.** It implements `Records`, so it can be put in a
-  `Catalog` as it is. So can the plain `Zone` it signed, once stored.
-- **`DnsSecStore` never signs.** It attaches keys on `find` and writes plain
-  `Zone`s back. Nothing outside `database/dnssec.rs` uses it, and no binary has any
-  DNSSEC option.
-- **Signing and serving work.** `DnsSecZone::secure_zone()` signs a zone, and a signed
-  zone read from SQLite is served with proofs, signed wildcard answers and referrals.
-- **Signatures are never re-signed** before they expire.
+- **Signing, serving and operating work.** Stored zones are signed by `ZoneSigner`,
+  from the `walnut` command or the server's schedule. `DnsSecZone` can also sign a zone
+  in memory, and be put in a `Catalog` itself.
 - **`DnsSecZone::update` leaves memory stale.** It applies updates to a clone. The
   clone shares the journal, so changes can be persisted while the in-memory zone
   stays old.
@@ -138,18 +134,11 @@ aws-lc-rs dependency that `dnssec-*` already pulls in), binding the key `id` and
 `zone_id` as associated data so a ciphertext cannot be moved between rows. Keep
 plaintext only in `Zeroizing` buffers (already used by `DnsKey`).
 
-**Master key source (open decision).** Options, in order of what I would suggest:
-
-1. A key file referenced by config / `--master-key-file`, mode 0600. Simple, and keeps
-   the key off the DB backup path.
-2. An environment variable. Easy for containers, but leaks through process listings
-   and crash dumps.
-3. An external KMS or HSM behind a small `KeyProvider` trait. Not needed now, but the
-   trait boundary lets us add it without schema changes.
-
-Whatever the source, introduce a `KeyProvider` trait (`seal` / `unseal`) so the
-database code does not know where the master key comes from. The CLI and the server
-both sign, so both need access to it.
+**Master key source.** A key file, mode 0600 or 0400, named by `--master-key-file` and
+by `master_key_file` in the server configuration. It keeps the key off the database's
+backup path. `KeyProvider` (`seal` / `unseal`) is the boundary at which an external KMS
+or HSM could be added without schema changes. An environment variable was rejected: it
+leaks through process listings and crash dumps.
 
 ## Phases
 
@@ -281,7 +270,19 @@ Files: `net/src/authority/{denial,mod,lookup}.rs`, `net/src/catalog/mod.rs`,
 the running server, the validating resolver accepts both kinds of referral, and
 `dig +dnssec` shows the expected sections.
 
-### Phase 4 - Operate it (L)
+### Phase 4 - Operate it (L) - done, except the admin API
+
+Files: `net/src/database/{keys,signer}.rs`, `net/src/migrations/03.dnssec.sql`,
+`net/src/bin/walnut/{dnssec,zone}.rs`, `net/src/bin/server/signing.rs`.
+
+Differences from the plan below:
+
+- `DnsSecStore` is removed.
+- Retiring a key stops it signing at once, and keeps it published until its signatures
+  have left caches. A `dnssec` metric and log line report each scheduled signing.
+- The schedule does not notice records written by other means: every write must go
+  through `ZoneSigner`. `SqliteStore::load` refuses to overwrite a signed zone, but
+  `CatalogStore::upsert` and `CatalogManager::insert` do not check.
 
 - **Key storage:** migration `03.dnssec.sql`, `KeyProvider` trait, AEAD sealing,
   `DnsSecKeyStore` (replaces `DnsSecStore`'s in-memory key list).

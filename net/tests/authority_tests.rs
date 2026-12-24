@@ -28,8 +28,6 @@ use walnut_dns::authority::{DnsSecZone, NxProofKind};
 use walnut_dns::authority::{LookupControlFlow, LookupOptions};
 #[cfg(feature = "__dnssec")]
 use walnut_dns::catalog::CatalogStore;
-#[cfg(feature = "__dnssec")]
-use walnut_dns::database::DnsSecStore;
 use walnut_proto::rr::Record;
 #[cfg(feature = "__dnssec")]
 use walnut_proto::rr::TimeToLive;
@@ -1001,14 +999,12 @@ async fn test_get_nsec() {
 async fn test_journal() {
     subscribe();
     // test that this message can be inserted
-    let catalog = DnsSecStore::new_sqlite(
-        SqliteStore::new_in_memory()
-            .await
-            .expect("could not create in memory DB"),
-    );
+    let catalog = SqliteStore::new_in_memory()
+        .await
+        .expect("could not create in memory DB");
 
     let mut authority = DnsSecZone::new(create_example());
-    authority.set_journal(catalog.journal().clone());
+    authority.set_journal(catalog.journal());
     authority.persist_to_journal().await.unwrap();
 
     let new_name = Name::from_str("new.example.com.").unwrap();
@@ -1054,6 +1050,7 @@ async fn test_journal() {
         .unwrap()
         .unwrap()
         .pop()
+        .map(DnsSecZone::new)
         .unwrap();
 
     recovered_authority
@@ -1082,14 +1079,12 @@ async fn test_journal() {
 async fn test_recovery() {
     subscribe();
     // test that this message can be inserted
-    let catalog = DnsSecStore::new_sqlite(
-        SqliteStore::new_in_memory()
-            .await
-            .expect("could not create in memory DB"),
-    );
+    let catalog = SqliteStore::new_in_memory()
+        .await
+        .expect("could not create in memory DB");
 
     let mut authority = DnsSecZone::new(create_example());
-    authority.set_journal(catalog.journal().clone());
+    authority.set_journal(catalog.journal());
     authority.persist_to_journal().await.unwrap();
 
     let recovered_authority = catalog
@@ -1098,6 +1093,7 @@ async fn test_recovery() {
         .unwrap()
         .unwrap()
         .pop()
+        .map(DnsSecZone::new)
         .unwrap();
 
     assert_eq!(

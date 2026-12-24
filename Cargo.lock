@@ -2193,6 +2193,7 @@ name = "walnut-dns"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bb8",
  "bytes",
  "camino",
@@ -2205,6 +2206,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "humantime",
  "humantime-serde",
  "hyper",
  "hyper-util",
@@ -2220,6 +2222,7 @@ dependencies = [
  "parking_lot",
  "pin-project",
  "rand 0.9.5",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

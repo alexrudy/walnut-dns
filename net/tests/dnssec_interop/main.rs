@@ -6,6 +6,8 @@
 //! skipped, except in CI, where it fails.
 #![cfg(feature = "__dnssec")]
 
+#[cfg(feature = "cli")]
+mod operations;
 mod support;
 
 use std::path::PathBuf;
