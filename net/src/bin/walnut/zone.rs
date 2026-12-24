@@ -7,7 +7,7 @@ use clap::{ArgGroup, arg};
 use walnut_dns::{
     SqliteStore, ZoneInfo,
     authority::Records,
-    catalog::{CatalogManager as _, CatalogStore as _},
+    catalog::CatalogStore as _,
     client::channel::{ChannelManager, ChannelSettings},
     client::nameserver::{Nameserver, NameserverConfig, TransportConfig},
     notify::{NotifyConfig, NotifyManager},
@@ -17,7 +17,7 @@ use walnut_proto::rr::{DNSClass, Name, RecordSet, RecordType, Zone, ZoneType, zo
 
 /// The `zone` command: manage the zones stored in a walnut database.
 pub fn command() -> clap::Command {
-    clap::Command::new("zone")
+    let command = clap::Command::new("zone")
         .about("Manage the zones in a walnut database")
         .subcommand_required(true)
         .arg_required_else_help(true)
@@ -112,7 +112,16 @@ pub fn command() -> clap::Command {
                         .multiple(true)
                         .args(["udp", "tcp", "tls", "https"]),
                 ),
+        );
+    #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+    let command = command
+        .arg(
+            arg!(--"master-key-file" <PATH> "Master key, to load or sign a zone with DNSSEC")
+                .global(true)
+                .value_parser(clap::value_parser!(PathBuf)),
         )
+        .subcommand(crate::dnssec::command());
+    command
 }
 
 /// Run a `zone` subcommand.
@@ -136,7 +145,11 @@ pub fn run(args: &clap::ArgMatches) -> Result<(), ()> {
                 "secondary" => ZoneType::Secondary,
                 _ => ZoneType::External,
             };
-            match load_zone_to_db(db, zone_file, name, zone_type) {
+            #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+            let master_key = matches.get_one::<PathBuf>("master-key-file");
+            #[cfg(not(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs")))]
+            let master_key = None;
+            match load_zone_to_db(db, zone_file, name, zone_type, master_key) {
                 Ok(_) => {}
                 Err(error) => {
                     eprintln!("Error loading zone from {}:", zone_file.display());
@@ -205,6 +218,18 @@ pub fn run(args: &clap::ArgMatches) -> Result<(), ()> {
             }
         }
 
+        #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+        Some(("dnssec", matches)) => {
+            let master_key = matches.get_one::<PathBuf>("master-key-file");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| eprintln!("{error}"))?;
+            runtime
+                .block_on(crate::dnssec::run(db, master_key, matches))
+                .map_err(|error| eprintln!("{error}"))?;
+        }
+
         _ => unreachable!("a subcommand is required"),
     }
 
@@ -216,6 +241,7 @@ fn load_zone_to_db(
     zone_file: &Path,
     origin: &Name,
     zone_type: ZoneType,
+    master_key: Option<&PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -227,10 +253,51 @@ fn load_zone_to_db(
 
         let mut zone = Zone::read_from_file(origin.clone(), zone_file, zone_type)?;
         zone.meta.status = ZoneStatus::Active;
-        catalog.insert(&zone).await?;
-        println!("Zone '{}' loaded successfully", zone.name());
+        let name = zone.name().clone();
+        match master_key {
+            #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+            Some(path) => {
+                let signer = crate::dnssec::signer(Some(path))?;
+                let supplied = dnssec_records(&zone);
+                let mut connection = crate::dnssec::open(db).await?;
+                let (_, report) = walnut_dns::database::immediate(&mut connection, |tx| {
+                    signer.load(tx, zone, jiff::Timestamp::now())
+                })?;
+                match report {
+                    Some(report) => {
+                        if supplied > 0 {
+                            eprintln!("Replaced {supplied} DNSSEC record sets from the zone file");
+                        }
+                        println!(
+                            "Zone '{name}' loaded and signed with serial {}; signatures expire {}",
+                            report.serial.get(),
+                            report.expires
+                        );
+                    }
+                    None => println!("Zone '{name}' loaded successfully"),
+                }
+            }
+            _ => {
+                catalog.load(zone).await?;
+                println!("Zone '{name}' loaded successfully");
+            }
+        }
         Ok(())
     })
+}
+
+/// How many record sets in a zone file are ones which signing would make.
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+fn dnssec_records(zone: &Zone) -> usize {
+    Records::records(zone)
+        .filter(|rrset| {
+            !rrset.rrsigs().is_empty()
+                || matches!(
+                    rrset.record_type(),
+                    RecordType::NSEC | RecordType::NSEC3 | RecordType::NSEC3PARAM
+                )
+        })
+        .count()
 }
 
 fn parse_protocol_matches(matches: &clap::ArgMatches) -> Vec<TransportConfig> {

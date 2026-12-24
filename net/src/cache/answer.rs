@@ -53,7 +53,12 @@ impl<C: ?Sized, S> tower::Layer<S> for AnswerCacheLayer<C> {
     }
 }
 
-/// See the [module documentation](self).
+/// A semantic-level answer cache.
+///
+/// It sits in a resolver stack above the recursor, in terms of [`DnsQuery`] and
+/// [`QueryLookup`]. (The wire-level [`DnsCacheService`](super::DnsCacheService) does the
+/// same job for a stub client's [`DnsRequest`](crate::messages::DnsRequest).) Cache
+/// failures never fail a query: a broken cache is a slow resolver, not a dead one.
 #[derive(Debug)]
 pub struct AnswerCache<C: ?Sized, S> {
     inner: S,

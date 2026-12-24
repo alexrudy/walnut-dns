@@ -102,6 +102,11 @@ impl Records for Zone {
             return Err(Mismatch("DNS Class"));
         }
 
+        // Signatures join the RRset they cover, including one at a CNAME.
+        if record.record_type() == RecordType::RRSIG {
+            return Ok(self.attach_rrsig(record));
+        }
+
         fn is_nsec(upsert_type: RecordType, occupied_type: RecordType) -> bool {
             // NSEC is always allowed
             upsert_type == RecordType::NSEC

@@ -65,6 +65,23 @@ jobs:
       - name: Run tests
         run: cargo test --features=${{ matrix.features }} --verbose
 
+  dnssec:
+    name: DNSSEC
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Independent implementations which check our signed zones. With `CI` set, a
+      # test fails rather than skips when one of these is missing.
+      - name: Install DNSSEC tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bind9-dnsutils bind9-utils ldnsutils unbound-host
+
+      - name: Run tests
+        run: cargo test --features=dnssec-ring,cli
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

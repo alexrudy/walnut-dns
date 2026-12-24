@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod client;
 pub mod codec;
 pub mod database;
+pub mod duration;
 pub mod error;
 pub mod lookup;
 pub mod messages;

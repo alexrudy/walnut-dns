@@ -1,18 +1,15 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Borrow;
 use std::fmt;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, RangeBounds};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use tracing::{debug, error};
-use walnut_proto::ProtocolError;
-use walnut_proto::dnssec::rdata::{DNSKEY, DNSSECRData, KEY, NSEC, NSEC3, NSEC3PARAM, RRSIG};
-use walnut_proto::dnssec::{DnsSecError, DnsSecResult, DnssecSigner, Nsec3HashAlgorithm};
+use walnut_proto::dnssec::rdata::{DNSKEY, DNSSECRData, KEY};
+use walnut_proto::dnssec::{DnsSecError, DnssecSigner, Nsec3HashAlgorithm};
 use walnut_proto::op::ResponseCode;
-use walnut_proto::rr::{DNSClass, Name, RData, RecordType, RrKey, TSigner};
+use walnut_proto::rr::{DNSClass, Name, RData, RrKey, SerialNumber, TSigner};
 
-use super::lookup::{LookupControlFlow, LookupOptions, LookupRecords};
-use super::{Lookup, LookupError, Records, Update, ZoneInfo};
+use super::{Lookup, Records, Update, ZoneInfo};
 use crate::authority::Journal;
 use crate::catalog::CatalogError;
 use crate::messages::server::{Decoded, UpdateRequest as _};
@@ -21,6 +18,7 @@ use walnut_proto::rr::{Mismatch, Record, RecordSet, TimeToLive};
 
 mod authorize;
 mod prerequisites;
+mod sign;
 mod update;
 
 /// Dummy implementation for disabling journaling.
@@ -74,6 +72,7 @@ pub struct DnsSecZone<Z> {
     //   may not support dynamic updates to register the new key... Hickory DNS will provide support
     //   for this, in some form, perhaps alternate root zones...
     secure_keys: Vec<DnssecSigner>,
+    published_keys: Vec<DNSKEY>,
     tsig_signers: Vec<TSigner>,
     journal: Option<Arc<dyn Journal<Self> + Send + Sync + 'static>>,
 }
@@ -135,10 +134,11 @@ where
     pub fn new(zone: Z) -> Self {
         Self {
             zone,
-            nx_proof_kind: None,
+            nx_proof_kind: Some(NxProofKind::Nsec),
             allow_update: false,
             is_dnssec_enabled: true,
             secure_keys: Vec::new(),
+            published_keys: Vec::new(),
             tsig_signers: Vec::new(),
             journal: None,
         }
@@ -278,444 +278,6 @@ where
 /// DNSSEC helper functions
 impl<Z> DnsSecZone<Z>
 where
-    Z: Records + ZoneInfo + Lookup,
-{
-    fn get_hashed_owner_name(
-        &self,
-        info: &Nsec3QueryInfo<'_>,
-        name: &Name,
-    ) -> Result<Name, ProtocolError> {
-        let hash = info.algorithm.hash(info.salt, name, info.iterations)?;
-        let label = data_encoding::BASE32_DNSSEC.encode(hash.as_ref());
-        self.origin().prepend_label(label)
-    }
-
-    fn proof(&self, info: Nsec3QueryInfo<'_>) -> Result<Vec<RecordSet>, LookupError> {
-        let Nsec3QueryInfo {
-            qname,
-            qtype,
-            has_wildcard_match,
-            ..
-        } = info;
-
-        let rr_key = RrKey::new(
-            self.get_hashed_owner_name(&info, self.origin())?,
-            RecordType::NSEC3,
-        );
-        let qname_match = self.get(&rr_key);
-
-        if has_wildcard_match {
-            // - Wildcard answer response.
-            let closest_encloser_name = self.closest_encloser_proof(qname, &info)?;
-            let Some((closest_encloser_name, _)) = closest_encloser_name else {
-                return Ok(vec![]);
-            };
-
-            let cover = self.find_cover(&closest_encloser_name, &info)?;
-            return Ok(cover.map_or_else(Vec::new, |rr_set| vec![rr_set]));
-        }
-
-        if let Some(rr_set) = qname_match {
-            // - No data response if the QTYPE is not DS.
-            // - No data response if the QTYPE is DS and there is an NSEC3 record matching QNAME.
-            return Ok(vec![rr_set.clone()]);
-        }
-
-        // - Name error response.
-        // - No data response if QTYPE is DS and there is not an NSEC3 record matching QNAME.
-        // - Wildcard no data response.
-        let mut records = Vec::new();
-        let (next_closer_name, closest_encloser_match) =
-            self.closest_encloser_proof(qname, &info)?.unzip();
-        if let Some(cover) = closest_encloser_match {
-            records.push(cover);
-        }
-
-        let Some(next_closer_name) = next_closer_name else {
-            return Ok(records);
-        };
-
-        if let Some(cover) = self.find_cover(&next_closer_name, &info)? {
-            records.push(cover);
-        }
-
-        let wildcard_match = {
-            let wildcard = qname.clone().into_wildcard();
-            self.keys().any(|rr_key| rr_key.name == wildcard)
-        };
-
-        if wildcard_match {
-            let wildcard_at_closest_encloser = next_closer_name.into_wildcard();
-            let rr_key = RrKey::new(
-                self.get_hashed_owner_name(&info, &wildcard_at_closest_encloser)?,
-                RecordType::NSEC3,
-            );
-
-            if let Some(record) = self.get(&rr_key) {
-                records.push(record.clone());
-            }
-        } else if qtype != RecordType::DS {
-            let wildcard_at_closest_encloser = next_closer_name.into_wildcard();
-            if let Some(cover) = self.find_cover(&wildcard_at_closest_encloser, &info)? {
-                records.push(cover);
-            }
-        }
-
-        records.sort_by(|a, b| a.name().cmp(b.name()));
-        records.dedup_by(|a, b| a.name() == b.name());
-        Ok(records)
-    }
-
-    fn closest_encloser_proof(
-        &self,
-        name: &Name,
-        info: &Nsec3QueryInfo<'_>,
-    ) -> Result<Option<(Name, RecordSet)>, ProtocolError> {
-        let mut next_closer_name = name.clone();
-        let mut closest_encloser = next_closer_name.base_name();
-
-        while !closest_encloser.is_root() {
-            let rr_key = RrKey::new(
-                self.get_hashed_owner_name(info, &closest_encloser)?,
-                RecordType::NSEC3,
-            );
-            if let Some(rrs) = self.get(&rr_key) {
-                return Ok(Some((next_closer_name, rrs.clone())));
-            }
-
-            next_closer_name = next_closer_name.base_name();
-            closest_encloser = closest_encloser.base_name();
-        }
-
-        Ok(None)
-    }
-
-    fn find_cover(
-        &self,
-        name: &Name,
-        info: &Nsec3QueryInfo<'_>,
-    ) -> Result<Option<RecordSet>, ProtocolError> {
-        let owner_name = self.get_hashed_owner_name(info, name)?;
-        let records = self
-            .records()
-            .filter(|rr_set| rr_set.record_type() == RecordType::NSEC3);
-
-        // Find the record with the largest owner name such that its owner name is before the
-        // hashed QNAME. If this record exist, it already covers QNAME. Otherwise, the QNAME
-        // preceeds all the existing NSEC3 records' owner names, meaning that it is covered by
-        // the NSEC3 record with the largest owner name.
-        Ok(records
-            .filter(|rr_set| rr_set.record_type() == RecordType::NSEC3)
-            .filter(|rr_set| rr_set.name() < &owner_name)
-            .max_by_key(|rr_set| rr_set.name())
-            .or_else(|| {
-                self.records()
-                    .filter(|rr_set| rr_set.record_type() == RecordType::NSEC3)
-                    .max_by_key(|rr_set| rr_set.name())
-            })
-            .cloned())
-    }
-
-    fn closest_nsec(&self, name: &Name) -> Option<RecordSet> {
-        for rr_set in self.records_reversed() {
-            if rr_set.record_type() != RecordType::NSEC {
-                continue;
-            }
-
-            if name < rr_set.name() {
-                continue;
-            }
-
-            // there should only be one record
-            let Some(record) = rr_set.records(false).next() else {
-                continue;
-            };
-
-            let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = record.rdata() else {
-                continue;
-            };
-
-            let next_domain_name = nsec.next_domain_name();
-            // the search name is less than the next NSEC record
-            if name < next_domain_name ||
-                // this is the last record, and wraps to the beginning of the zone
-                next_domain_name < rr_set.name()
-            {
-                return Some(rr_set.clone());
-            }
-        }
-
-        None
-    }
-
-    fn nsec_zone(&mut self) {
-        // only create nsec records for secure zones
-
-        use std::mem;
-        if self.secure_keys.is_empty() {
-            return;
-        }
-        tracing::debug!("generating nsec records: {}", self.origin());
-
-        // first remove all existing nsec records
-        let delete_keys: Vec<RrKey> = self
-            .zone
-            .keys()
-            .filter(|k| k.record_type == RecordType::NSEC)
-            .cloned()
-            .collect();
-
-        for key in delete_keys {
-            self.zone.remove(&key);
-        }
-
-        // now go through and generate the nsec records
-        let ttl = self.minimum_ttl();
-        let serial = self.serial();
-        let mut records: Vec<Record> = vec![];
-
-        {
-            let mut nsec_info: Option<(&walnut_proto::rr::Name, BTreeSet<RecordType>)> = None;
-            for key in self.zone.keys() {
-                match &mut nsec_info {
-                    None => nsec_info = Some((&key.name, BTreeSet::from([key.record_type]))),
-                    Some((name, vec)) if **name == key.name => {
-                        vec.insert(key.record_type);
-                    }
-                    Some((name, vec)) => {
-                        // names aren't equal, create the NSEC record
-                        let rdata = NSEC::new_cover_self(key.name.clone(), mem::take(vec));
-                        let record = Record::from_rdata(name.clone(), ttl, rdata);
-                        records.push(record.into_record_rdata());
-
-                        // new record...
-                        nsec_info = Some((&key.name, BTreeSet::from([key.record_type])))
-                    }
-                }
-            }
-
-            // the last record
-            if let Some((name, vec)) = nsec_info {
-                // names aren't equal, create the NSEC record
-                let rdata = NSEC::new_cover_self(self.origin().clone(), vec);
-                let record = Record::from_rdata(name.clone(), ttl, rdata);
-                records.push(record.into_record_rdata());
-            }
-        }
-
-        // insert all the nsec records
-        for record in records {
-            let upserted = self.upsert(record, serial);
-            debug_assert!(upserted.is_ok());
-        }
-    }
-
-    fn nsec3_zone(
-        &mut self,
-        hash_alg: Nsec3HashAlgorithm,
-        salt: &[u8],
-        iterations: u16,
-        opt_out: bool,
-    ) -> DnsSecResult<()> {
-        // only create nsec records for secure zones
-        if self.secure_keys.is_empty() {
-            return Ok(());
-        }
-        tracing::debug!(
-            "generating nsec3 records: {origin}",
-            origin = self.zone.origin()
-        );
-
-        // first remove all existing nsec records
-        let delete_keys = self
-            .zone
-            .keys()
-            .filter(|k| k.record_type == RecordType::NSEC3)
-            .cloned()
-            .collect::<Vec<_>>();
-
-        for key in delete_keys {
-            self.zone.remove(&key);
-        }
-
-        // now go through and generate the nsec3 records
-        let ttl = self.minimum_ttl();
-        let serial = self.serial();
-
-        // Store the record types of each domain name so we can generate NSEC3 records for each
-        // domain name.
-        let mut record_types = HashMap::new();
-        record_types.insert(
-            self.zone.origin().clone(),
-            ([RecordType::NSEC3PARAM].into(), true),
-        );
-
-        let mut delegation_points = HashSet::<Name>::new();
-
-        for key in self.zone.keys() {
-            if !self.zone.origin().zone_of(&key.name) {
-                // Non-authoritative record outside of zone
-                continue;
-            }
-            if delegation_points
-                .iter()
-                .any(|name| name.zone_of(&key.name) && name != &key.name)
-            {
-                // Non-authoritative record below zone cut
-                continue;
-            }
-            if key.record_type == RecordType::NS && &key.name != self.zone.origin() {
-                delegation_points.insert(key.name.clone());
-            }
-
-            // Store the type of the current record under its domain name
-            match record_types.entry(key.name.clone()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let (rtypes, exists): &mut (HashSet<RecordType>, bool) = entry.get_mut();
-                    rtypes.insert(key.record_type);
-                    *exists = true;
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert((HashSet::from([key.record_type]), true));
-                }
-            }
-        }
-
-        if opt_out {
-            // Delete owner names that have unsigned delegations.
-            let ns_only = HashSet::from([RecordType::NS]);
-            record_types.retain(|_name, (types, _exists)| types != &ns_only);
-        }
-
-        // For every domain name between the current name and the origin, add it to `record_types`
-        // without any record types. This covers all the empty non-terminals that must have an NSEC3
-        // record as well.
-        for name in record_types.keys().cloned().collect::<Vec<_>>() {
-            let mut parent = name.base_name();
-            while parent.num_labels() > self.zone.origin().num_labels() {
-                record_types
-                    .entry(parent.clone())
-                    .or_insert_with(|| (HashSet::new(), false));
-                parent = parent.base_name();
-            }
-        }
-
-        // Compute the hash of all the names.
-        let mut record_types = record_types
-            .into_iter()
-            .map(|(name, (type_bit_maps, exists))| {
-                let hashed_name = hash_alg.hash(salt, &name, iterations)?;
-                Ok((hashed_name, (type_bit_maps, exists)))
-            })
-            .collect::<Result<Vec<_>, ProtocolError>>()?;
-        // Sort by hash.
-        record_types.sort_by(|(a, _), (b, _)| a.as_ref().cmp(b.as_ref()));
-
-        let mut records = vec![];
-
-        // Generate an NSEC3 record for every name
-        for (i, (hashed_name, (type_bit_maps, exists))) in record_types.iter().enumerate() {
-            // Get the next hashed name following the hash order.
-            let next_index = (i + 1) % record_types.len();
-            let next_hashed_name = record_types[next_index].0.as_ref().to_vec();
-
-            let rdata = NSEC3::new(
-                hash_alg,
-                opt_out,
-                iterations,
-                salt.to_vec(),
-                next_hashed_name,
-                type_bit_maps
-                    .iter()
-                    .copied()
-                    .chain(exists.then_some(RecordType::RRSIG)),
-            );
-
-            let name = self
-                .zone
-                .origin()
-                .prepend_label(data_encoding::BASE32_DNSSEC.encode(hashed_name.as_ref()))?;
-
-            let record = Record::from_rdata(name, ttl, rdata);
-            records.push(record.into_record_rdata());
-        }
-
-        // Include the NSEC3PARAM record.
-        let rdata = NSEC3PARAM::new(hash_alg, opt_out, iterations, salt.to_vec());
-        let record = Record::from_rdata(self.zone.origin().clone(), ttl, rdata);
-        records.push(record.into_record_rdata());
-
-        // insert all the NSEC3 records.
-        for record in records {
-            let upserted = self.zone.upsert(record, serial);
-            debug_assert!(upserted.is_ok());
-        }
-
-        Ok(())
-    }
-
-    fn sign_zone(&mut self) -> DnsSecResult<()> {
-        tracing::debug!("signing zone: {}", self.zone.origin());
-
-        let dns_class = self.zone.dns_class();
-        let secure_keys = &self.secure_keys;
-
-        // TODO: should this be an error?
-        if secure_keys.is_empty() {
-            tracing::warn!(
-                "attempt to sign_zone {} for dnssec, but no keys available!",
-                self.origin()
-            )
-        }
-
-        // sign all record_sets, as of 0.12.1 this includes DNSKEY
-        for rr_set in self.zone.records_mut() {
-            Self::sign_rrset(rr_set, secure_keys, dns_class)?;
-        }
-
-        Ok(())
-    }
-
-    pub(super) fn sign_rrset(
-        rr_set: &mut RecordSet,
-        secure_keys: &[DnssecSigner],
-        zone_class: DNSClass,
-    ) -> DnsSecResult<()> {
-        let inception = Timestamp::now();
-
-        rr_set.clear_rrsigs();
-
-        for signer in secure_keys {
-            debug!(
-                "signing rr_set: {}, {} with: {}",
-                rr_set.name(),
-                rr_set.record_type(),
-                signer.key().algorithm(),
-            );
-
-            let rrsig = match RRSIG::from_rrset(rr_set, zone_class, inception, signer) {
-                Ok(rrsig) => rrsig,
-                Err(err) => {
-                    error!("could not create RRSIG for rrset: {err}");
-                    continue;
-                }
-            };
-
-            rr_set
-                .insert_rrsig(Record::from_rdata(
-                    rr_set.name().clone(),
-                    rr_set.ttl(),
-                    RData::DNSSEC(DNSSECRData::RRSIG(rrsig)),
-                ))
-                .map_err(|_| DnsSecError::Message("Mismatched DNSSEC records in record set"))?;
-        }
-
-        Ok(())
-    }
-}
-
-impl<Z> DnsSecZone<Z>
-where
     Z: ZoneInfo + Records + Lookup,
 {
     /// Add an authentication key for DNS updates
@@ -782,42 +344,16 @@ where
         Ok(())
     }
 
-    /// Secure the zone with DNSSEC
-    ///
-    /// Performs a complete DNSSEC operation on the zone:
-    /// 1. Generates NSEC or NSEC3 records for non-existence proofs
-    /// 2. Increments the SOA serial number
-    /// 3. Signs all records in the zone with configured keys
-    ///
-    /// This should be called after any zone modifications to maintain
-    /// DNSSEC validity.
-    ///
-    /// # Returns
-    ///
-    /// Success or a DNSSEC error if the operation fails
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if signing fails or NSEC generation fails
-    #[tracing::instrument(skip_all, level = "trace")]
-    pub fn secure_zone(&mut self) -> DnsSecResult<()> {
-        match self.nx_proof_kind.as_ref() {
-            Some(NxProofKind::Nsec) => self.nsec_zone(),
-            Some(NxProofKind::Nsec3 {
-                algorithm,
-                salt,
-                iterations,
-                opt_out,
-            }) => self.nsec3_zone(*algorithm, &salt.clone(), *iterations, *opt_out)?,
-            None => (),
-        }
+    /// Publish a key in the DNSKEY RRset without signing with it: one which is about to
+    /// be used, or whose signatures may still be cached. It appears when the zone is next
+    /// signed.
+    pub fn add_published_key(&mut self, dnskey: DNSKEY) {
+        self.published_keys.push(dnskey);
+    }
 
-        // need to resign any records at the current serial number and bump the number.
-        // first bump the serial number on the SOA, so that it is resigned with the new serial.
-        self.increment_soa_serial();
-
-        // TODO: should we auto sign here? or maybe up a level...
-        self.sign_zone()
+    /// Give back the wrapped zone.
+    pub fn into_inner(self) -> Z {
+        self.zone
     }
 }
 
@@ -862,6 +398,61 @@ where
     }
 }
 
+/// The records of the wrapped zone, so that a signed zone can be served from a
+/// [`Catalog`](crate::Catalog) as it is.
+///
+/// Changing records this way does not sign them: call
+/// [`secure_zone`](DnsSecZone::secure_zone) afterwards.
+impl<Z> Records for DnsSecZone<Z>
+where
+    Z: Records,
+{
+    fn get(&self, key: &RrKey) -> Option<&RecordSet> {
+        self.zone.get(key)
+    }
+
+    fn get_mut(&mut self, key: &RrKey) -> Option<&mut RecordSet> {
+        self.zone.get_mut(key)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &RrKey> {
+        self.zone.keys()
+    }
+
+    fn records(&self) -> impl Iterator<Item = &RecordSet> {
+        self.zone.records()
+    }
+
+    fn records_reversed(&self) -> impl Iterator<Item = &RecordSet> {
+        self.zone.records_reversed()
+    }
+
+    fn records_mut(&mut self) -> impl Iterator<Item = &mut RecordSet> {
+        self.zone.records_mut()
+    }
+
+    fn upsert(&mut self, record: Record, serial: SerialNumber) -> Result<bool, Mismatch> {
+        self.zone.upsert(record, serial)
+    }
+
+    fn remove(&mut self, key: &RrKey) -> Option<RecordSet> {
+        self.zone.remove(key)
+    }
+
+    fn replace(&mut self, rrset: RecordSet) -> Option<RecordSet> {
+        self.zone.replace(rrset)
+    }
+
+    fn range<T, R>(&self, range: R) -> impl Iterator<Item = (&RrKey, &RecordSet)>
+    where
+        T: Ord + ?Sized,
+        RrKey: Borrow<T> + Ord,
+        R: RangeBounds<T>,
+    {
+        self.zone.range(range)
+    }
+}
+
 #[async_trait::async_trait]
 impl<Z> Update for DnsSecZone<Z>
 where
@@ -890,98 +481,16 @@ where
     /// * `lookup_options` - Query-related lookup options (e.g., DNSSEC DO bit, supported hash
     ///                      algorithms, etc.)
     #[allow(unused_variables)]
-    async fn get_nsec_records(
-        &self,
-        name: &Name,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords> {
-        let rr_key = RrKey::new(name.clone(), RecordType::NSEC);
-        let no_data = self.get(&rr_key).map(|rr_set| {
-            LookupRecords::records(vec![rr_set.clone().into()], lookup_options.clone())
-        });
-
-        if let Some(no_data) = no_data {
-            return LookupControlFlow::Continue(Ok(no_data));
-        }
-
-        let closest_proof = self.closest_nsec(name);
-
-        // we need the wildcard proof, but make sure that it's still part of the zone.
-        let wildcard = name.base_name();
-        let origin = self.origin();
-        let wildcard = if origin.zone_of(&wildcard) {
-            wildcard
-        } else {
-            origin.clone()
-        };
-
-        // don't duplicate the record...
-        let wildcard_proof = if wildcard != *name {
-            self.closest_nsec(&wildcard)
-        } else {
-            None
-        };
-
-        let proofs = match (closest_proof, wildcard_proof) {
-            (Some(closest_proof), Some(wildcard_proof)) => {
-                // dedup with the wildcard proof
-                if wildcard_proof != closest_proof {
-                    vec![wildcard_proof, closest_proof]
-                } else {
-                    vec![closest_proof]
-                }
-            }
-            (None, Some(proof)) | (Some(proof), None) => vec![proof],
-            (None, None) => vec![],
-        };
-
-        LookupControlFlow::Continue(Ok(LookupRecords::records(
-            proofs.into_iter().map(|rrset| rrset.into()).collect(),
-            lookup_options,
-        )))
-    }
-
-    /// Return the NSEC3 records based on the information available for a query.
-    #[allow(unused_variables)]
-    async fn get_nsec3_records(
-        &self,
-        info: Nsec3QueryInfo<'_>,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords> {
-        LookupControlFlow::Continue(self.proof(info).map(|proof| {
-            LookupRecords::records(
-                proof.into_iter().map(|rrset| rrset.into()).collect(),
-                lookup_options,
-            )
-        }))
-    }
-
-    /// Returns the kind of non-existence proof used for this zone.
     fn nx_proof_kind(&self) -> Option<&NxProofKind> {
         self.nx_proof_kind.as_ref()
     }
 }
 
-/// Information required to compute the NSEC3 records that should be sent for a query.
-pub struct Nsec3QueryInfo<'q> {
-    /// The queried name.
-    pub qname: &'q Name,
-    /// The queried record type.
-    pub qtype: RecordType,
-    /// Whether there was a wildcard match for `qname` regardless of `qtype`.
-    pub has_wildcard_match: bool,
-    /// The algorithm used to hash the names.
-    pub algorithm: Nsec3HashAlgorithm,
-    /// The salt used for hashing.
-    pub salt: &'q [u8],
-    /// The number of hashing iterations.
-    pub iterations: u16,
-}
-
 /// The kind of non-existence proof provided by the nameserver
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum NxProofKind {
     /// Use NSEC
+    #[default]
     Nsec,
     /// Use NSEC3
     Nsec3 {
@@ -994,4 +503,18 @@ pub enum NxProofKind {
         /// The Opt-Out flag.
         opt_out: bool,
     },
+}
+
+impl NxProofKind {
+    /// NSEC3 with the parameters recommended by
+    /// [RFC 9276](https://datatracker.ietf.org/doc/html/rfc9276): SHA-1, no additional
+    /// iterations, no salt and no opt-out.
+    pub fn nsec3() -> Self {
+        NxProofKind::Nsec3 {
+            algorithm: Nsec3HashAlgorithm::SHA1,
+            salt: Arc::from([]),
+            iterations: 0,
+            opt_out: false,
+        }
+    }
 }

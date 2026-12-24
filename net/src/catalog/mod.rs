@@ -206,10 +206,14 @@ async fn lookup_response(
                 lookup.set_response_code(ResponseCode::NoError);
                 lookup.set_authoritative(false);
 
+                let proofs = records.proofs().to_vec();
                 if let Some((ns, glue)) = records.into_referral() {
                     let sections = lookup.records_mut();
-                    sections.authorities =
-                        ns.records(lookup_options.dnssec_ok()).cloned().collect();
+                    sections.authorities = ns
+                        .records(lookup_options.dnssec_ok())
+                        .chain(proofs.iter().flat_map(|rrset| rrset.records(true)))
+                        .cloned()
+                        .collect();
                     sections.additionals = glue
                         .iter()
                         .flat_map(|rrset| rrset.records(false).cloned())
@@ -251,13 +255,22 @@ async fn lookup_response(
         };
 
         tracing::trace!("process ns and soa");
+        // Proofs only come from signed zones, and only when DO is set.
+        let proofs = match &answers {
+            Some(answers) => answers.proofs().to_vec(),
+            None => {
+                authority
+                    .denial_of_existence(query.name(), query.query_type(), lookup_options.clone())
+                    .await
+            }
+        };
         let (ns, soa) = if answers.is_some() {
             // SOA queries should return the NS records as well.
             if query.query_type().is_soa() {
                 // This was a successful authoritative lookup for SOA:
                 //   get the NS records as well.
                 tracing::trace!("ns lookup for SOA query");
-                match authority.ns(lookup_options).await.into_result() {
+                match authority.ns(lookup_options.clone()).await.into_result() {
                     Some(Ok(ns)) => (Some(ns), None),
                     Some(Err(e)) => {
                         tracing::warn!("ns_lookup errored: {e}");
@@ -270,17 +283,19 @@ async fn lookup_response(
                 }
             } else {
                 tracing::trace!("query is not soa, skipping process");
-                //TODO: Add DNSSEC support here
                 (None, None)
             }
         } else {
             tracing::trace!("no answers to process");
-            let nsecs = None;
-            match authority.soa_secure(lookup_options).await.into_result() {
-                Some(Ok(soa)) => (nsecs, Some(soa)),
+            match authority
+                .soa_secure(lookup_options.clone())
+                .await
+                .into_result()
+            {
+                Some(Ok(soa)) => (None, Some(soa)),
                 Some(Err(e)) => {
                     tracing::warn!("failed to lookup soa: {e}");
-                    (nsecs, None)
+                    (None, None)
                 }
                 None => {
                     tracing::warn!("unexpected lookup skip");
@@ -309,9 +324,12 @@ async fn lookup_response(
         records
             .authorities
             .extend(soa.unwrap_or_else(LookupRecords::default).iter().cloned());
+        records
+            .authorities
+            .extend(proofs.iter().flat_map(|rrset| rrset.records(true).cloned()));
         records.additionals = additionals
             .iter()
-            .flat_map(|rr_set| rr_set.iter().cloned())
+            .flat_map(|rr_set| rr_set.records(lookup_options.dnssec_ok()).cloned())
             .collect();
 
         lookup
@@ -606,9 +624,36 @@ where
         Ok(self.handle_lookup(query).await?)
     }
 
+    /// The zones which should answer `query`: the closest enclosing ones, except that DS
+    /// lives on the parent side of a delegation
+    /// ([RFC 4035 section 3.1.4.1](https://datatracker.ietf.org/doc/html/rfc4035#section-3.1.4.1)).
+    async fn find_for(&self, query: &Query) -> Result<Option<Vec<A>>, CatalogError> {
+        let name = query.name();
+        let zones = self.find(name).await?;
+        let at_apex = zones.iter().flatten().any(|zone| zone.origin() == name);
+        if query.query_type() != RecordType::DS || !at_apex || name.is_root() {
+            return Ok(zones);
+        }
+
+        // Only a parent which delegates this name may answer for it: any other zone
+        // above it would deny that the name exists at all.
+        if let Some(parents) = self.find(&name.base_name()).await?
+            && let Some(parent) = parents.first()
+            && parent.zone_type().is_authoritative()
+            && let Some(Ok(records)) = parent
+                .lookup(name, RecordType::NS, LookupOptions::default())
+                .await
+                .into_result()
+            && records.is_referral()
+        {
+            return Ok(Some(parents));
+        }
+        Ok(zones)
+    }
+
     // Implementation for `lookup()` which doesn't introduce a tracing span.
     pub(crate) async fn handle_lookup(&self, query: DnsQuery) -> Result<QueryLookup, LookupError> {
-        let authorities: Vec<A> = match self.find(query.name()).await {
+        let authorities: Vec<A> = match self.find_for(query.query()).await {
             Ok(Some(zones)) => zones,
             Ok(None) => {
                 tracing::trace!("No authorities found for {}", query.name());

@@ -8,7 +8,7 @@
 //!
 //! - [`ZoneInfo`] - Trait providing basic zone metadata and configuration
 //! - [`Lookup`] - Trait for DNS record lookup and zone modification operations
-//! - [`DnsSecZone`] - DNSSEC-enabled zone authority with cryptographic capabilities
+//! - `DnsSecZone` - DNSSEC-enabled zone authority with cryptographic capabilities, with a DNSSEC feature
 //!
 //! # Features
 //!
@@ -33,6 +33,7 @@ use crate::messages::server::Decoded;
 use walnut_proto::op::Message;
 use walnut_proto::rr::{Mismatch, Record, RecordSet, SerialNumber, TimeToLive, Zone, ZoneType};
 
+mod denial;
 #[cfg(feature = "__dnssec")]
 pub mod dnssec;
 pub(crate) mod edns;
@@ -40,8 +41,7 @@ pub(crate) mod error;
 pub(crate) mod lookup;
 pub(crate) mod zone;
 
-#[cfg(feature = "__dnssec")]
-pub use self::dnssec::Nsec3QueryInfo;
+use self::denial::Denial;
 #[cfg(feature = "__dnssec")]
 pub use self::dnssec::NxProofKind;
 #[cfg(feature = "__dnssec")]
@@ -321,6 +321,19 @@ pub trait Lookup: ZoneInfo {
         lookup_options: LookupOptions,
     ) -> LookupControlFlow<LookupRecords>;
 
+    /// The records which prove that a negative response from this zone is true, for its
+    /// authority section: empty unless DNSSEC was asked for and the zone is signed.
+    ///
+    /// `name` and `query_type` are those of a lookup which found no records.
+    async fn denial_of_existence(
+        &self,
+        _name: &Name,
+        _query_type: RecordType,
+        _lookup_options: LookupOptions,
+    ) -> Vec<Arc<RecordSet>> {
+        Vec::new()
+    }
+
     /// Returns the SOA record for the zone
     async fn soa_secure(&self, lookup_options: LookupOptions) -> LookupControlFlow<LookupRecords> {
         self.lookup(self.origin(), RecordType::SOA, lookup_options)
@@ -347,6 +360,15 @@ where
     ) -> LookupControlFlow<LookupRecords> {
         let lz = LookupZone(self);
         lz.lookup(name, query_type, lookup_options).await
+    }
+
+    async fn denial_of_existence(
+        &self,
+        name: &Name,
+        _query_type: RecordType,
+        lookup_options: LookupOptions,
+    ) -> Vec<Arc<RecordSet>> {
+        LookupZone(self).denial_of_existence(name, &lookup_options)
     }
 }
 
@@ -487,19 +509,6 @@ pub trait Update: ZoneInfo {
     /// ```
     async fn update(&mut self, _update: &Decoded<Message>) -> Result<bool, ResponseCode>;
 
-    async fn get_nsec_records(
-        &self,
-        name: &Name,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords>;
-
-    #[cfg(feature = "__dnssec")]
-    async fn get_nsec3_records(
-        &self,
-        info: Nsec3QueryInfo<'_>,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords>;
-
     #[cfg(feature = "__dnssec")]
     fn nx_proof_kind(&self) -> Option<&NxProofKind>;
 }
@@ -512,25 +521,6 @@ impl Update for Zone {
             tracing::warn!(origin=%ZoneInfo::origin(self), "No update for non-DNSSEC Zone");
         }
         Err(ResponseCode::NotImp)
-    }
-
-    #[expect(unused_variables)]
-    async fn get_nsec_records(
-        &self,
-        name: &Name,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords> {
-        LookupControlFlow::Continue(Ok(LookupRecords::empty()))
-    }
-
-    #[expect(unused_variables)]
-    #[cfg(feature = "__dnssec")]
-    async fn get_nsec3_records(
-        &self,
-        info: Nsec3QueryInfo<'_>,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords> {
-        LookupControlFlow::Continue(Ok(LookupRecords::empty()))
     }
 
     #[cfg(feature = "__dnssec")]
@@ -559,13 +549,21 @@ where
             && let Some(cut) = self.zone_cut(name, query_type)
         {
             tracing::trace!(%name, cut=%cut.name(), "name is delegated, referring");
-            return LookupControlFlow::Continue(Ok(self.referral(cut, lookup_options)));
+            let proofs = self.delegation_proof(cut.name(), &lookup_options);
+            let mut referral = self.referral(cut, lookup_options);
+            referral.set_proofs(proofs);
+            return LookupControlFlow::Continue(Ok(referral));
         }
 
+        let mut proofs = Vec::new();
         let (result, additionals) = if query_type == RecordType::AXFR {
             self.lookup_axfr(lookup_options).await
         } else if query_type == RecordType::ANY {
+            proofs = self.wildcard_proof(name, &lookup_options);
             self.lookup_any(name, lookup_options)
+        } else if query_type == RecordType::RRSIG {
+            proofs = self.wildcard_proof(name, &lookup_options);
+            self.lookup_rrsigs(name, lookup_options)
         } else {
             let answer = self.lookup_records(name, query_type, lookup_options.clone());
             if let Some(rrset) = &answer {
@@ -583,6 +581,16 @@ where
                 }
                 _ => Vec::new(),
             };
+
+            // Back up whatever was synthesized from a wildcard, and, if the chain ends
+            // at something this zone says does not exist, that too.
+            if let Some(first) = &answer {
+                for rrset in std::iter::once(first).chain(&chain) {
+                    proofs.extend(self.wildcard_proof(rrset.name(), &lookup_options));
+                }
+                let last = chain.last().unwrap_or(first);
+                proofs.extend(self.chain_end_proof(last, query_type, &lookup_options));
+            }
 
             // evaluate any cnames for additional inclusion
             let additional_records_chain_root: Option<(_, _)> = answer
@@ -683,6 +691,7 @@ where
         result.map(|mut answers| {
             tracing::trace!(%name, "found {} records ({} additionals)", answers.len(), additionals.as_ref().map_or(0, |addl| addl.len()));
             answers.set_additionals(additionals.unwrap_or_default());
+            answers.set_proofs(unique(proofs));
             answers
         })
     }
@@ -737,7 +746,7 @@ where
             rrsets = self
                 .rrsets_at(&wildcard)
                 .into_iter()
-                .map(|rrset| rrset.with_name(name.clone()))
+                .map(|rrset| rrset.expand_wildcard(name.clone()))
                 .collect();
         }
 
@@ -747,6 +756,12 @@ where
                 None,
             );
         }
+
+        // A made-up HINFO record has no signature, so a validator would reject it.
+        let policy = match policy {
+            AnyPolicy::Hinfo if self.signed(&lookup_options).is_some() => AnyPolicy::Minimal,
+            policy => policy,
+        };
 
         match policy {
             AnyPolicy::Full | AnyPolicy::NotImp => {}
@@ -770,6 +785,129 @@ where
             ))),
             None,
         )
+    }
+
+    /// The signatures at `name`, of every RRset there.
+    fn lookup_rrsigs(
+        &self,
+        name: &Name,
+        lookup_options: LookupOptions,
+    ) -> LookupChain<LookupRecords> {
+        use LookupControlFlow::Continue;
+
+        let mut rrsets = self.rrsets_at(name);
+        if rrsets.is_empty()
+            && let Some(wildcard) = self.wildcard_for(name)
+        {
+            rrsets = self
+                .rrsets_at(&wildcard)
+                .into_iter()
+                .map(|rrset| rrset.expand_wildcard(name.clone()))
+                .collect();
+        }
+
+        let mut signatures = RecordSet::new(name.clone(), RecordType::RRSIG);
+        signatures.set_dns_class(ZoneInfo::dns_class(self.0));
+        let serial = ZoneInfo::serial(self.0);
+        for rrsig in rrsets.iter().flat_map(|rrset| rrset.rrsigs()) {
+            if let Err(error) = signatures.insert(rrsig.clone(), serial) {
+                tracing::warn!(%name, "misplaced signature: {error}");
+            }
+        }
+
+        if signatures.is_empty() {
+            return (
+                Continue(Err(LookupError::from(ResponseCode::NXDomain))),
+                None,
+            );
+        }
+
+        (
+            Continue(Ok(LookupRecords::records(
+                vec![Arc::new(signatures)],
+                lookup_options,
+            ))),
+            None,
+        )
+    }
+
+    /// The proofs of this zone, if it is signed and they were asked for.
+    fn signed(&self, lookup_options: &LookupOptions) -> Option<Denial<'z, Z>> {
+        lookup_options
+            .dnssec_ok()
+            .then(|| Denial::new(self.0))
+            .flatten()
+    }
+
+    /// See [`Lookup::denial_of_existence`].
+    fn denial_of_existence(
+        &self,
+        name: &Name,
+        lookup_options: &LookupOptions,
+    ) -> Vec<Arc<RecordSet>> {
+        let Some(denial) = self.signed(lookup_options) else {
+            return Vec::new();
+        };
+
+        if self.name_exists(name) {
+            denial.no_data(name)
+        } else if let Some(wildcard) = self.wildcard_for(name) {
+            denial.wildcard_no_data(name, &wildcard)
+        } else if let Some(encloser) = self.closest_encloser(name) {
+            denial.name_error(name, &encloser)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// What a referral says about DS: the DS records of a secure delegation, or the proof
+    /// that there are none.
+    fn delegation_proof(&self, cut: &Name, lookup_options: &LookupOptions) -> Vec<Arc<RecordSet>> {
+        let Some(denial) = self.signed(lookup_options) else {
+            return Vec::new();
+        };
+        match self.0.get(&RrKey::new(cut.clone(), RecordType::DS)) {
+            Some(ds) if !ds.is_empty() => vec![Arc::new(ds.clone())],
+            _ => denial.no_data(cut),
+        }
+    }
+
+    /// The proof which goes with an answer for `name`, if a wildcard synthesized it.
+    fn wildcard_proof(&self, name: &Name, lookup_options: &LookupOptions) -> Vec<Arc<RecordSet>> {
+        match (self.signed(lookup_options), self.wildcard_for(name)) {
+            (Some(denial), Some(wildcard)) => denial.wildcard_answer(name, &wildcard.base_name()),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A CNAME chain may end at a name or type which this zone does not hold. A signed
+    /// zone says so, with the same records as a negative response.
+    fn chain_end_proof(
+        &self,
+        last: &RecordSet,
+        query_type: RecordType,
+        lookup_options: &LookupOptions,
+    ) -> Vec<Arc<RecordSet>> {
+        let origin = ZoneInfo::origin(self.0);
+        let target = match maybe_next_name(last, query_type) {
+            Some((target, RecordType::CNAME)) if query_type != RecordType::CNAME => target,
+            _ => return Vec::new(),
+        };
+        if self.signed(lookup_options).is_none()
+            || !origin.zone_of(&target)
+            || self.zone_cut(&target, query_type).is_some()
+            || self
+                .lookup_records(&target, query_type, lookup_options.clone())
+                .is_some()
+        {
+            return Vec::new();
+        }
+
+        let soa = self.0.get(&RrKey::new(origin.clone(), RecordType::SOA));
+        soa.map(|soa| Arc::new(soa.clone()))
+            .into_iter()
+            .chain(self.denial_of_existence(&target, lookup_options))
+            .collect()
     }
 
     /// The delegation which covers `name`, if there is one: the NS RRset at the zone cut.
@@ -835,7 +973,7 @@ where
         let end = RrKey::new(name.clone(), RecordType::Unknown(u16::MAX));
         self.0
             .range(&start..=&end)
-            .filter(|(_, rrset)| !rrset.is_empty())
+            .filter(|(_, rrset)| is_data(rrset))
             .map(|(_, rrset)| rrset.clone())
             .collect()
     }
@@ -848,7 +986,7 @@ where
     fn name_exists(&self, name: &Name) -> bool {
         self.0
             .records()
-            .any(|rrset| !rrset.is_empty() && (rrset.name() == name || name.zone_of(rrset.name())))
+            .any(|rrset| is_data(rrset) && (rrset.name() == name || name.zone_of(rrset.name())))
     }
 
     /// The wildcard name which synthesizes answers for `name`, if there is one.
@@ -862,8 +1000,17 @@ where
             return None;
         }
 
+        // The wildcard is `*` prepended to the closest encloser. (`Name::into_wildcard`
+        // would instead replace the encloser's first label.) It may itself be an empty
+        // non-terminal, which answers with no data rather than not at all.
+        let wildcard = self.closest_encloser(name)?.prepend_label("*").ok()?;
+        self.name_exists(&wildcard).then_some(wildcard)
+    }
+
+    /// The nearest ancestor of `name` which exists in this zone.
+    fn closest_encloser(&self, name: &Name) -> Option<Name> {
         let origin = ZoneInfo::origin(self.0);
-        if !origin.zone_of(name) {
+        if name.is_root() || !origin.zone_of(name) {
             return None;
         }
 
@@ -874,14 +1021,7 @@ where
             }
             encloser = encloser.base_name();
         }
-        if !origin.zone_of(&encloser) {
-            return None;
-        }
-
-        // The wildcard is `*` prepended to the closest encloser. (`Name::into_wildcard`
-        // would instead replace the encloser's first label.)
-        let wildcard = encloser.prepend_label("*").ok()?;
-        (!self.rrsets_at(&wildcard).is_empty()).then_some(wildcard)
+        origin.zone_of(&encloser).then_some(encloser)
     }
 
     /// Perform a direct lookup for a set of records matching the query type
@@ -919,7 +1059,7 @@ where
         {
             self.0
             .range(&start_range_key..=&end_range_key)
-            .filter(|(_, rr_set)| !rr_set.is_empty())
+            .filter(|(_, rr_set)| is_data(rr_set))
             // remember CNAME can be the only record at a particular label
             .find(|(key, _)| {
                 key.record_type == query_type
@@ -946,12 +1086,7 @@ where
         let rrset = self.lookup_record(&wildcard, query_type, lookup_options)?;
 
         // we need to change the name to the query name in the result set since this was a wildcard
-        let new_answer = rrset.with_name(name.clone());
-
-        //TODO This needs to be signed.
-        tracing::warn!("New answer created, need to re-sign it if DNSSEC is enabled");
-
-        Some(new_answer)
+        Some(rrset.expand_wildcard(name.clone()))
     }
 
     /// Follow a CNAME held in this zone to the records it points at.
@@ -972,6 +1107,12 @@ where
 
         while let Some(name) = next.take() {
             if chain.len() >= MAX_CNAME_CHAIN || !seen.insert(name.clone()) {
+                break;
+            }
+            // Below a delegation we only have glue, which is not an answer.
+            if ZoneInfo::zone_type(self.0).is_authoritative()
+                && self.zone_cut(&name, query_type).is_some()
+            {
                 break;
             }
             let Some(rrset) = self.lookup_records(&name, query_type, lookup_options.clone()) else {
@@ -1045,6 +1186,24 @@ where
             None
         }
     }
+}
+
+/// Whether an RRset makes its owner a name which can be looked up.
+///
+/// An NSEC3 record sits at the hash of some other name, and a query for the hash name
+/// must be treated as if it were not there
+/// ([RFC 5155 section 7.2.8](https://datatracker.ietf.org/doc/html/rfc5155#section-7.2.8)).
+fn is_data(rrset: &RecordSet) -> bool {
+    !rrset.is_empty() && rrset.record_type() != RecordType::NSEC3
+}
+
+/// Drop RRsets which appear more than once, keeping the order.
+fn unique(rrsets: Vec<Arc<RecordSet>>) -> Vec<Arc<RecordSet>> {
+    let mut seen = HashSet::new();
+    rrsets
+        .into_iter()
+        .filter(|rrset| seen.insert(rrset.rrkey()))
+        .collect()
 }
 
 /// The most CNAMEs followed for one answer, so that a long chain cannot be used to amplify.
