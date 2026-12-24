@@ -8,6 +8,7 @@ use serde::Deserialize;
 pub struct Config {
     pub db: DatabaseConfig,
     pub server: ServerConfig,
+    pub cache: CacheConfig,
 }
 
 impl Config {
@@ -32,6 +33,14 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self { path: "".into() }
     }
+}
+
+/// The recursive caches of a `walnut-server` on this host.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// The file the server was given with `--cache`
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

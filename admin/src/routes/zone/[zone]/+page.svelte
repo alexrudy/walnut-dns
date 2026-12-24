@@ -2,6 +2,7 @@
 	import { resolve } from '$app/paths';
 	import StatusBadge from '#lib/components/StatusBadge.svelte';
 	import ToggleStatusForm from '#lib/components/ToggleStatusForm.svelte';
+	import DeleteZoneForm from '#lib/components/DeleteZoneForm.svelte';
 	import RecordsTable from '#lib/components/RecordsTable.svelte';
 	import ZoneSettingsForm from '#lib/components/ZoneSettingsForm.svelte';
 	import type { PageProps } from './$types';
@@ -30,4 +31,5 @@
 {#key zone.id}
 	<ZoneSettingsForm {zone} />
 	<RecordsTable zone={zone.id} records={data.records} />
+	<DeleteZoneForm {zone} />
 {/key}

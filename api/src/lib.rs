@@ -7,6 +7,7 @@ use walnut_dns::database::{ConnectionManager, SqliteStore};
 
 #[cfg(feature = "admin")]
 mod admin;
+mod cache;
 pub mod config;
 mod records;
 mod zone;
@@ -30,7 +31,11 @@ pub async fn serve(config: config::Config) -> Result<(), Box<dyn std::error::Err
 
     let router = axum::Router::new()
         .route("/healthz", get(healthz))
-        .nest("/api/zone/", zone::router().with_state(manager));
+        .nest("/api/zone/", zone::router().with_state(manager))
+        .nest(
+            "/api/cache",
+            cache::router(config.cache.path.map(Into::into)),
+        );
 
     #[cfg(feature = "admin")]
     let router = router.fallback(admin::serve_asset);

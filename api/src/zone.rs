@@ -1,3 +1,5 @@
+use std::str::FromStr as _;
+
 use crate::records;
 use axum::{
     Json, Router,
@@ -9,8 +11,13 @@ use axum::{
 };
 use serde::Deserialize;
 use tokio::task::spawn_blocking;
-use walnut_dns::database::{ConnectionManager, ZonePersistence};
-use walnut_proto::rr::{DNSClass, Name, Zone, ZoneID, ZoneType, zone::ZoneStatus};
+use walnut_dns::{
+    authority::Records as _,
+    database::{ConnectionManager, ZonePersistence},
+};
+use walnut_proto::rr::{
+    DNSClass, Name, Record, SerialNumber, Zone, ZoneID, ZoneType, rdata, zone::ZoneStatus,
+};
 
 pub(crate) async fn connected<F, R>(
     manager: ConnectionManager,
@@ -130,18 +137,139 @@ async fn patch_zone(
     Ok(status)
 }
 
+/// A zone to create, along with what its SOA and NS records are built from.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewZone {
+    name: String,
+    zone_type: ZoneType,
+    /// Absolute, or relative to the zone. The first is the primary nameserver.
+    nameservers: Vec<String>,
+    /// Who is responsible for the zone. Defaults to `hostmaster` at the zone.
+    admin_email: Option<String>,
+    /// TTL of the SOA and NS records.
+    ttl: Option<u32>,
+}
+
+/// Parse a name, ending it with `origin` unless it's already absolute.
+fn parse_name(name: &str, origin: &Name) -> Result<Name, String> {
+    let name = name.trim();
+    if name == "@" {
+        return Ok(origin.clone());
+    }
+    if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '@') {
+        return Err(format!("Bad name: {name:?}"));
+    }
+    let parsed = Name::from_str(name).map_err(|e| format!("Bad name {name}: {e}"))?;
+    if parsed.is_fqdn() {
+        Ok(parsed)
+    } else {
+        parsed
+            .append_domain(origin)
+            .map_err(|e| format!("Bad name {name}: {e}"))
+    }
+}
+
+/// The mailbox name for an SOA record: `jane.doe@example.com` is one label,
+/// `jane.doe`, followed by the domain.
+fn parse_mailbox(email: &str, origin: &Name) -> Result<Name, String> {
+    let Some((local, domain)) = email.trim().split_once('@') else {
+        return Err(format!("Bad email address: {email}"));
+    };
+    let bad = |e| format!("Bad email address {email}: {e}");
+    let mut domain = parse_name(domain, &Name::root()).map_err(bad)?;
+    domain.set_fqdn(true);
+    if local.is_empty() || local.contains(char::is_whitespace) {
+        return Err(format!("Bad email address: {email}"));
+    }
+    domain
+        .prepend_label(local)
+        .map_err(|e| format!("Bad email address for {origin}: {e}"))
+}
+
+impl NewZone {
+    /// Build the zone, or explain what's wrong with the request.
+    fn build(self) -> Result<Zone, String> {
+        let mut name = parse_name(&self.name, &Name::root())?.to_lowercase();
+        name.set_fqdn(true);
+        if name.is_root() {
+            return Err("A zone name is required".into());
+        }
+
+        let nameservers = self
+            .nameservers
+            .iter()
+            .map(|server| parse_name(server, &name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(primary) = nameservers.first() else {
+            return Err("At least one nameserver is required".into());
+        };
+        let mailbox = match self.admin_email.as_deref().map(str::trim) {
+            None | Some("") => parse_name("hostmaster", &name)?,
+            Some(email) => parse_mailbox(email, &name)?,
+        };
+
+        let ttl = self.ttl.unwrap_or(3600);
+        let soa = rdata::SOA::new(primary.clone(), mailbox, 1, 7200, 3600, 1_209_600, 300);
+        let soa = Record::from_rdata(name.clone(), ttl.into(), soa);
+        let mut zone = Zone::empty(name.clone(), soa, self.zone_type, false);
+        for server in nameservers {
+            let ns = Record::from_rdata(name.clone(), ttl.into(), rdata::NS(server));
+            zone.upsert(ns.into_record_rdata(), SerialNumber::ZERO)
+                .map_err(|e| format!("Bad nameserver: {e}"))?;
+        }
+        Ok(zone)
+    }
+}
+
+async fn create_zone(
+    State(manager): State<ConnectionManager>,
+    Json(new): Json<NewZone>,
+) -> Result<Response<Body>, Response<Body>> {
+    let zone = match new.build() {
+        Ok(zone) => zone,
+        Err(message) => return Ok((StatusCode::BAD_REQUEST, message).into_response()),
+    };
+
+    let created = connected(manager, move |conn| {
+        // Take the write lock before looking, so two requests can't both insert.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let zones = ZonePersistence::new(&tx);
+        if zones.all()?.iter().any(|name| name == zone.name()) {
+            return Ok(Err(zone));
+        }
+        zones.upsert(&zone)?;
+        tx.commit()?;
+        Ok(Ok(zone))
+    })
+    .await?;
+
+    Ok(match created {
+        Ok(zone) => (StatusCode::CREATED, Json(zone)).into_response(),
+        Err(zone) => (
+            StatusCode::CONFLICT,
+            format!("The zone {} already exists", zone.name()),
+        )
+            .into_response(),
+    })
+}
+
 async fn delete_zone(
     State(manager): State<ConnectionManager>,
     Path(id): Path<ZoneID>,
 ) -> Result<impl IntoResponse, Response<Body>> {
-    connected(manager, move |conn| {
+    let deleted = connected(manager, move |conn| {
         let tx = conn.transaction()?;
-        ZonePersistence::new(&tx).delete(id)?;
+        let deleted = ZonePersistence::new(&tx).delete(id)?;
         tx.commit()?;
-        Ok(())
+        Ok(deleted)
     })
     .await?;
-    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+    Ok(if deleted == 0 {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::NO_CONTENT
+    })
 }
 
 /// List every zone (id, name, status, ...) without its records.
@@ -184,7 +312,7 @@ async fn find_zone(
 
 pub(crate) fn router() -> Router<ConnectionManager> {
     Router::new()
-        .route("/", get(list_all_zones))
+        .route("/", get(list_all_zones).post(create_zone))
         .route("/list/{name}", get(list_zones))
         .route("/find/{name}", get(find_zone))
         .route(
@@ -198,4 +326,112 @@ pub(crate) fn router() -> Router<ConnectionManager> {
                 .patch(patch_zone)
                 .delete(delete_zone),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Request;
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    async fn call(router: &Router, method: &str, path: &str, body: Value) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn api() -> (tempfile::TempDir, ConnectionManager, Router) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let manager = crate::connect(path.to_str().unwrap()).await.unwrap();
+        let router = router().with_state(manager.clone());
+        (dir, manager, router)
+    }
+
+    #[tokio::test]
+    async fn creates_and_deletes_zones() {
+        let (_dir, manager, router) = api().await;
+        let new = json!({
+            "name": "Example.COM",
+            "zone_type": "Primary",
+            "nameservers": ["ns1", "ns2.example.net."],
+            "admin_email": "jane.doe@example.com",
+        });
+
+        let (status, body) = call(&router, "POST", "/", new.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let zone: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(zone["name"], "example.com.");
+        assert_eq!(zone["status"], "Active");
+        let id = zone["id"].as_str().unwrap().to_owned();
+
+        let (_, body) = call(&router, "GET", &format!("/{id}/records"), Value::Null).await;
+        let records: Vec<Value> = serde_json::from_str(&body).unwrap();
+        let mut data: Vec<_> = records
+            .iter()
+            .map(|r| r["data"].as_str().unwrap())
+            .collect();
+        data.sort();
+        assert_eq!(
+            data,
+            [
+                "ns1.example.com.",
+                "ns1.example.com. jane\\.doe.example.com. 1 7200 3600 1209600 300",
+                "ns2.example.net.",
+            ]
+        );
+
+        let (status, _) = call(&router, "POST", "/", new).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let path = format!("/{id}");
+        let (status, _) = call(&router, "DELETE", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&router, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&router, "DELETE", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let orphans: u32 = connected(manager, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM record", [], |row| row.get(0))
+        })
+        .await
+        .unwrap();
+        assert_eq!(orphans, 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_zones() {
+        let (_dir, _, router) = api().await;
+        for (name, nameservers, email) in [
+            ("", vec!["ns1"], None),
+            (".", vec!["ns1"], None),
+            ("bad name", vec!["ns1"], None),
+            ("example.com", vec![], None),
+            ("example.com", vec![""], None),
+            ("example.com", vec!["ns1"], Some("nobody")),
+        ] {
+            let new = json!({
+                "name": name,
+                "zone_type": "Primary",
+                "nameservers": nameservers,
+                "admin_email": email,
+            });
+            let (status, body) = call(&router, "POST", "/", new).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name} {body}");
+        }
+        let (_, body) = call(&router, "GET", "/", Value::Null).await;
+        assert_eq!(body, "[]");
+    }
 }

@@ -16,6 +16,18 @@ cargo run -p walnut-api --features admin -- --config <FILE>
 The interface is served at `/`, alongside the API at `/api`. Neither has any
 authentication, so only listen on a trusted network.
 
+## Cache
+
+To browse and flush the recursive caches, run `walnut-server` on the same host
+with `--recursive --cache <PATH>`, and give `walnut-api` the same file:
+
+```toml
+[cache]
+path = "/var/lib/walnut/cache.db"
+```
+
+Both processes need to be able to write it.
+
 ## Developing
 
 Run `walnut-api` (the feature isn't needed), then:
