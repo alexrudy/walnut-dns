@@ -193,6 +193,16 @@ impl Fixture {
                     RData::CNAME(CNAME(name("www.example.com."))),
                 ),
                 ("*.wild.example.com.", a(20)),
+                // A wildcard which is itself an empty non-terminal.
+                ("host.*.hollow.example.com.", a(22)),
+                (
+                    "dangling.example.com.",
+                    RData::CNAME(CNAME(name("missing.example.com."))),
+                ),
+                (
+                    "to-wild.example.com.",
+                    RData::CNAME(CNAME(name("any.wild.example.com."))),
+                ),
                 // Makes `ent.example.com.` an empty non-terminal.
                 ("host.ent.example.com.", a(21)),
                 (SECURE, ns("ns.secure.example.com.")),

@@ -1,7 +1,7 @@
 # DNSSEC plan: authoritative, pre-signed zones
 
-Status: Phases 0 to 2 are implemented; the CI job for the interop harness has not run
-yet. Phases 3 to 5 are proposed.
+Status: Phases 0 to 3 are implemented; the CI job for the interop harness has not run
+yet. Phases 4 and 5 are proposed.
 
 ## Scope
 
@@ -39,26 +39,19 @@ from (see [Key storage](#key-storage)).
 Verified by reading the code. The first point was also checked with a compile
 probe.
 
-- **A signed zone cannot be served from `DnsSecZone`.** `DnsSecZone<Zone>` does not
-  implement `Records`, so it is not `Lookup`, and cannot be used in a `Catalog`.
+- **`DnsSecZone` can be served.** It implements `Records`, so it can be put in a
+  `Catalog` as it is. So can the plain `Zone` it signed, once stored.
 - **`DnsSecStore` never signs.** It attaches keys on `find` and writes plain
   `Zone`s back. Nothing outside `database/dnssec.rs` uses it, and no binary has any
   DNSSEC option.
-- **Signing in memory works.** `DnsSecZone::secure_zone()` signs a zone and builds
-  NSEC/NSEC3.
-- **No proofs on the wire.** `lookup_response` has `nsecs = None`;
-  `get_nsec_records`/`get_nsec3_records` are never called outside the dnssec
-  module; `QueryLookup::authority_records()` drops everything but SOA/NS/DS.
+- **Signing and serving work.** `DnsSecZone::secure_zone()` signs a zone, and a signed
+  zone read from SQLite is served with proofs, signed wildcard answers and referrals.
 - **Signatures are never re-signed** before they expire.
 - **`DnsSecZone::update` leaves memory stale.** It applies updates to a clone. The
   clone shares the journal, so changes can be persisted while the in-memory zone
   stays old.
-- **Wildcard answers are unsigned.** `RecordSet::with_name` clears RRSIGs.
-- **Referrals carry no DS / no-DS proof.**
-- **AXFR omits attached RRSIGs when DO is not set** (its iterator filters on
-  `dnssec_ok`). NSEC records are separate RRsets and are not filtered.
-- **The additional section includes RRSIGs without DO.** `lookup_response` builds it
-  with `rr_set.iter()`.
+- **ANAME answers are unsigned.** The address records are synthesized at query time,
+  so a validator rejects them in a signed zone.
 
 ## Architecture
 
@@ -90,12 +83,9 @@ Two principles:
 transaction. The admin API (`api/src/records.rs` on the `admin-api` branch) edits
 zones that way.
 
-Because proofs are selected from stored NSEC/NSEC3 records, selection has to work on
-`Records + ZoneInfo`, so `LookupZone` can use it for a plain `Zone`. The logic inside
-`DnsSecZone` today (`closest_nsec`, `find_cover`, `closest_encloser_proof`, `proof`)
-should be rewritten there, with tests, rather than moved. For example,
-`get_nsec_records` looks for the wildcard proof at the parent name instead of at
-`*.<closest encloser>`.
+Because proofs are selected from stored NSEC/NSEC3 records, selection works on
+`Records + ZoneInfo` (`net/src/authority/denial.rs`), so `LookupZone` can use it for a
+plain `Zone`.
 
 ## Key storage
 
@@ -242,9 +232,10 @@ and `KeyRole` in `net/src/database/dnssec.rs`.
 fixture zone, for both NSEC and NSEC3. `dnssec-verify` alone is not enough: it accepts
 signed glue.
 
-### Phase 3 - Serve it correctly (M-L)
+### Phase 3 - Serve it correctly (M-L) - done
 
-Files: `net/src/catalog/mod.rs`, `net/src/authority/mod.rs`, `net/src/lookup.rs`.
+Files: `net/src/authority/{denial,mod,lookup}.rs`, `net/src/catalog/mod.rs`,
+`net/src/{lookup,server/mod}.rs`.
 
 - **Rewrite proof selection** over `Records + ZoneInfo` (see Architecture). Detect
   "signed" from stored data.
@@ -271,7 +262,20 @@ Files: `net/src/catalog/mod.rs`, `net/src/authority/mod.rs`, `net/src/lookup.rs`
   existing name.
 - **Additional section** includes RRSIGs only when DO is set.
 - **AXFR** includes RRSIG/NSEC/NSEC3/DNSKEY regardless of DO.
-- Replace the `TODO: Add DNSSEC support here` markers in `lookup_response`.
+- **Where proofs travel.** A lookup which finds records carries them in
+  `LookupRecords::proofs`; for one which does not, the catalog asks
+  `Lookup::denial_of_existence`. These replace `Update::get_nsec_records` and
+  `get_nsec3_records`, which are gone.
+- **CNAME chains** which end at a missing name or type in the zone carry the SOA and the
+  proof. The response code stays `NOERROR`. A chain stops at a delegation.
+- **DS routing** uses the parent only if it delegates the name; any other zone above
+  would deny that the name exists.
+- **Without DO,** `ValidateLookup` also removes RRSIG/NSEC/NSEC3 from the authority
+  section of cached and recursive answers.
+- **`ANY` with the HINFO policy** answers as `minimal` in a signed zone when DO is set,
+  since a made-up HINFO cannot be signed.
+- **Opt-out** wildcard answers validate as insecure, not secure
+  ([RFC 5155 section 9.2](https://datatracker.ietf.org/doc/html/rfc5155#section-9.2)).
 
 **Done when:** `delv` validates positive, NXDOMAIN, NODATA and wildcard answers from
 the running server, the validating resolver accepts both kinds of referral, and
@@ -298,7 +302,7 @@ the running server, the validating resolver accepts both kinds of referral, and
 - **Admin API (on the `admin-api` branch).** Any record edit to a signed zone must go
   through `ZoneSigner`, in the same transaction as the edit.
 - **`DnsSecStore`:** remove it, or reduce it to a thin wrapper over the new key store.
-  It cannot be served as-is.
+  It can be put in a `Catalog`, but it never signs.
 
 **Done when:** an operator can enable DNSSEC on a zone, get a DS record, edit a record
 through the CLI/API, and see a validating resolver (`delv`) keep working with no
@@ -328,7 +332,10 @@ answers `NOTIMP` for UPDATE, so nothing is exposed today.
 - **Full re-sign cost** is O(zone) per change. Fine for small zones; revisit if zones
   grow.
 - **Query cost.** Each query loads the whole zone from SQLite, and signing makes a
-  zone several times larger. Measure this in Phase 3.
+  zone several times larger. For 1,000 names (release build, in-memory database) a query
+  with DO takes about 3.5 ms unsigned and 13 ms signed, with NSEC or NSEC3. Negative
+  answers cost the same as positive ones, so it is the load, not the proof selection.
+  Loading only the RRsets a query needs is the fix if this matters.
 - **Secondaries.** A signed zone transferred by AXFR carries its signatures. Whether
   secondaries re-sign or serve as-is is not addressed here.
 - **Response sizes.** DNSSEC responses are larger. TCP serving and EDNS-aware UDP

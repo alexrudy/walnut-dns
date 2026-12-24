@@ -23,7 +23,6 @@ use walnut_dns::ZoneInfo as _;
 use walnut_dns::authority::Records as _;
 use walnut_dns::authority::Search as _;
 #[cfg(feature = "__dnssec")]
-use walnut_dns::authority::Update as _;
 #[cfg(feature = "__dnssec")]
 use walnut_dns::authority::{DnsSecZone, NxProofKind};
 use walnut_dns::authority::{LookupControlFlow, LookupOptions};
@@ -987,12 +986,13 @@ async fn test_get_nsec() {
     let lower_name = name.clone();
 
     let results = authority
-        .get_nsec_records(&lower_name, LookupOptions::for_dnssec(true))
-        .await
-        .unwrap();
+        .denial_of_existence(&lower_name, RecordType::A, LookupOptions::for_dnssec(true))
+        .await;
 
-    for record in &results {
-        assert!(*record.name() < name);
+    assert!(!results.is_empty());
+    for rrset in &results {
+        assert_eq!(rrset.record_type(), RecordType::NSEC);
+        assert!(*rrset.name() < name);
     }
 }
 

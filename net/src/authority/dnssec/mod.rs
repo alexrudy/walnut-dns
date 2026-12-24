@@ -1,16 +1,15 @@
+use std::borrow::Borrow;
 use std::fmt;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, RangeBounds};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use walnut_proto::ProtocolError;
 use walnut_proto::dnssec::rdata::{DNSKEY, DNSSECRData, KEY};
 use walnut_proto::dnssec::{DnsSecError, DnssecSigner, Nsec3HashAlgorithm};
 use walnut_proto::op::ResponseCode;
-use walnut_proto::rr::{DNSClass, Name, RData, RecordType, RrKey, TSigner};
+use walnut_proto::rr::{DNSClass, Name, RData, RrKey, SerialNumber, TSigner};
 
-use super::lookup::{LookupControlFlow, LookupOptions, LookupRecords};
-use super::{Lookup, LookupError, Records, Update, ZoneInfo};
+use super::{Lookup, Records, Update, ZoneInfo};
 use crate::authority::Journal;
 use crate::catalog::CatalogError;
 use crate::messages::server::{Decoded, UpdateRequest as _};
@@ -277,179 +276,6 @@ where
 /// DNSSEC helper functions
 impl<Z> DnsSecZone<Z>
 where
-    Z: Records + ZoneInfo + Lookup,
-{
-    fn get_hashed_owner_name(
-        &self,
-        info: &Nsec3QueryInfo<'_>,
-        name: &Name,
-    ) -> Result<Name, ProtocolError> {
-        let hash = info.algorithm.hash(info.salt, name, info.iterations)?;
-        let label = data_encoding::BASE32_DNSSEC.encode(hash.as_ref());
-        self.origin().prepend_label(label)
-    }
-
-    fn proof(&self, info: Nsec3QueryInfo<'_>) -> Result<Vec<RecordSet>, LookupError> {
-        let Nsec3QueryInfo {
-            qname,
-            qtype,
-            has_wildcard_match,
-            ..
-        } = info;
-
-        let rr_key = RrKey::new(
-            self.get_hashed_owner_name(&info, self.origin())?,
-            RecordType::NSEC3,
-        );
-        let qname_match = self.get(&rr_key);
-
-        if has_wildcard_match {
-            // - Wildcard answer response.
-            let closest_encloser_name = self.closest_encloser_proof(qname, &info)?;
-            let Some((closest_encloser_name, _)) = closest_encloser_name else {
-                return Ok(vec![]);
-            };
-
-            let cover = self.find_cover(&closest_encloser_name, &info)?;
-            return Ok(cover.map_or_else(Vec::new, |rr_set| vec![rr_set]));
-        }
-
-        if let Some(rr_set) = qname_match {
-            // - No data response if the QTYPE is not DS.
-            // - No data response if the QTYPE is DS and there is an NSEC3 record matching QNAME.
-            return Ok(vec![rr_set.clone()]);
-        }
-
-        // - Name error response.
-        // - No data response if QTYPE is DS and there is not an NSEC3 record matching QNAME.
-        // - Wildcard no data response.
-        let mut records = Vec::new();
-        let (next_closer_name, closest_encloser_match) =
-            self.closest_encloser_proof(qname, &info)?.unzip();
-        if let Some(cover) = closest_encloser_match {
-            records.push(cover);
-        }
-
-        let Some(next_closer_name) = next_closer_name else {
-            return Ok(records);
-        };
-
-        if let Some(cover) = self.find_cover(&next_closer_name, &info)? {
-            records.push(cover);
-        }
-
-        let wildcard_match = {
-            let wildcard = qname.clone().into_wildcard();
-            self.keys().any(|rr_key| rr_key.name == wildcard)
-        };
-
-        if wildcard_match {
-            let wildcard_at_closest_encloser = next_closer_name.into_wildcard();
-            let rr_key = RrKey::new(
-                self.get_hashed_owner_name(&info, &wildcard_at_closest_encloser)?,
-                RecordType::NSEC3,
-            );
-
-            if let Some(record) = self.get(&rr_key) {
-                records.push(record.clone());
-            }
-        } else if qtype != RecordType::DS {
-            let wildcard_at_closest_encloser = next_closer_name.into_wildcard();
-            if let Some(cover) = self.find_cover(&wildcard_at_closest_encloser, &info)? {
-                records.push(cover);
-            }
-        }
-
-        records.sort_by(|a, b| a.name().cmp(b.name()));
-        records.dedup_by(|a, b| a.name() == b.name());
-        Ok(records)
-    }
-
-    fn closest_encloser_proof(
-        &self,
-        name: &Name,
-        info: &Nsec3QueryInfo<'_>,
-    ) -> Result<Option<(Name, RecordSet)>, ProtocolError> {
-        let mut next_closer_name = name.clone();
-        let mut closest_encloser = next_closer_name.base_name();
-
-        while !closest_encloser.is_root() {
-            let rr_key = RrKey::new(
-                self.get_hashed_owner_name(info, &closest_encloser)?,
-                RecordType::NSEC3,
-            );
-            if let Some(rrs) = self.get(&rr_key) {
-                return Ok(Some((next_closer_name, rrs.clone())));
-            }
-
-            next_closer_name = next_closer_name.base_name();
-            closest_encloser = closest_encloser.base_name();
-        }
-
-        Ok(None)
-    }
-
-    fn find_cover(
-        &self,
-        name: &Name,
-        info: &Nsec3QueryInfo<'_>,
-    ) -> Result<Option<RecordSet>, ProtocolError> {
-        let owner_name = self.get_hashed_owner_name(info, name)?;
-        let records = self
-            .records()
-            .filter(|rr_set| rr_set.record_type() == RecordType::NSEC3);
-
-        // Find the record with the largest owner name such that its owner name is before the
-        // hashed QNAME. If this record exist, it already covers QNAME. Otherwise, the QNAME
-        // preceeds all the existing NSEC3 records' owner names, meaning that it is covered by
-        // the NSEC3 record with the largest owner name.
-        Ok(records
-            .filter(|rr_set| rr_set.record_type() == RecordType::NSEC3)
-            .filter(|rr_set| rr_set.name() < &owner_name)
-            .max_by_key(|rr_set| rr_set.name())
-            .or_else(|| {
-                self.records()
-                    .filter(|rr_set| rr_set.record_type() == RecordType::NSEC3)
-                    .max_by_key(|rr_set| rr_set.name())
-            })
-            .cloned())
-    }
-
-    fn closest_nsec(&self, name: &Name) -> Option<RecordSet> {
-        for rr_set in self.records_reversed() {
-            if rr_set.record_type() != RecordType::NSEC {
-                continue;
-            }
-
-            if name < rr_set.name() {
-                continue;
-            }
-
-            // there should only be one record
-            let Some(record) = rr_set.records(false).next() else {
-                continue;
-            };
-
-            let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = record.rdata() else {
-                continue;
-            };
-
-            let next_domain_name = nsec.next_domain_name();
-            // the search name is less than the next NSEC record
-            if name < next_domain_name ||
-                // this is the last record, and wraps to the beginning of the zone
-                next_domain_name < rr_set.name()
-            {
-                return Some(rr_set.clone());
-            }
-        }
-
-        None
-    }
-}
-
-impl<Z> DnsSecZone<Z>
-where
     Z: ZoneInfo + Records + Lookup,
 {
     /// Add an authentication key for DNS updates
@@ -558,6 +384,61 @@ where
     }
 }
 
+/// The records of the wrapped zone, so that a signed zone can be served from a
+/// [`Catalog`](crate::Catalog) as it is.
+///
+/// Changing records this way does not sign them: call
+/// [`secure_zone`](DnsSecZone::secure_zone) afterwards.
+impl<Z> Records for DnsSecZone<Z>
+where
+    Z: Records,
+{
+    fn get(&self, key: &RrKey) -> Option<&RecordSet> {
+        self.zone.get(key)
+    }
+
+    fn get_mut(&mut self, key: &RrKey) -> Option<&mut RecordSet> {
+        self.zone.get_mut(key)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &RrKey> {
+        self.zone.keys()
+    }
+
+    fn records(&self) -> impl Iterator<Item = &RecordSet> {
+        self.zone.records()
+    }
+
+    fn records_reversed(&self) -> impl Iterator<Item = &RecordSet> {
+        self.zone.records_reversed()
+    }
+
+    fn records_mut(&mut self) -> impl Iterator<Item = &mut RecordSet> {
+        self.zone.records_mut()
+    }
+
+    fn upsert(&mut self, record: Record, serial: SerialNumber) -> Result<bool, Mismatch> {
+        self.zone.upsert(record, serial)
+    }
+
+    fn remove(&mut self, key: &RrKey) -> Option<RecordSet> {
+        self.zone.remove(key)
+    }
+
+    fn replace(&mut self, rrset: RecordSet) -> Option<RecordSet> {
+        self.zone.replace(rrset)
+    }
+
+    fn range<T, R>(&self, range: R) -> impl Iterator<Item = (&RrKey, &RecordSet)>
+    where
+        T: Ord + ?Sized,
+        RrKey: Borrow<T> + Ord,
+        R: RangeBounds<T>,
+    {
+        self.zone.range(range)
+    }
+}
+
 #[async_trait::async_trait]
 impl<Z> Update for DnsSecZone<Z>
 where
@@ -586,92 +467,9 @@ where
     /// * `lookup_options` - Query-related lookup options (e.g., DNSSEC DO bit, supported hash
     ///                      algorithms, etc.)
     #[allow(unused_variables)]
-    async fn get_nsec_records(
-        &self,
-        name: &Name,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords> {
-        let rr_key = RrKey::new(name.clone(), RecordType::NSEC);
-        let no_data = self.get(&rr_key).map(|rr_set| {
-            LookupRecords::records(vec![rr_set.clone().into()], lookup_options.clone())
-        });
-
-        if let Some(no_data) = no_data {
-            return LookupControlFlow::Continue(Ok(no_data));
-        }
-
-        let closest_proof = self.closest_nsec(name);
-
-        // we need the wildcard proof, but make sure that it's still part of the zone.
-        let wildcard = name.base_name();
-        let origin = self.origin();
-        let wildcard = if origin.zone_of(&wildcard) {
-            wildcard
-        } else {
-            origin.clone()
-        };
-
-        // don't duplicate the record...
-        let wildcard_proof = if wildcard != *name {
-            self.closest_nsec(&wildcard)
-        } else {
-            None
-        };
-
-        let proofs = match (closest_proof, wildcard_proof) {
-            (Some(closest_proof), Some(wildcard_proof)) => {
-                // dedup with the wildcard proof
-                if wildcard_proof != closest_proof {
-                    vec![wildcard_proof, closest_proof]
-                } else {
-                    vec![closest_proof]
-                }
-            }
-            (None, Some(proof)) | (Some(proof), None) => vec![proof],
-            (None, None) => vec![],
-        };
-
-        LookupControlFlow::Continue(Ok(LookupRecords::records(
-            proofs.into_iter().map(|rrset| rrset.into()).collect(),
-            lookup_options,
-        )))
-    }
-
-    /// Return the NSEC3 records based on the information available for a query.
-    #[allow(unused_variables)]
-    async fn get_nsec3_records(
-        &self,
-        info: Nsec3QueryInfo<'_>,
-        lookup_options: LookupOptions,
-    ) -> LookupControlFlow<LookupRecords> {
-        LookupControlFlow::Continue(self.proof(info).map(|proof| {
-            LookupRecords::records(
-                proof.into_iter().map(|rrset| rrset.into()).collect(),
-                lookup_options,
-            )
-        }))
-    }
-
-    /// Returns the kind of non-existence proof used for this zone.
     fn nx_proof_kind(&self) -> Option<&NxProofKind> {
         self.nx_proof_kind.as_ref()
     }
-}
-
-/// Information required to compute the NSEC3 records that should be sent for a query.
-pub struct Nsec3QueryInfo<'q> {
-    /// The queried name.
-    pub qname: &'q Name,
-    /// The queried record type.
-    pub qtype: RecordType,
-    /// Whether there was a wildcard match for `qname` regardless of `qtype`.
-    pub has_wildcard_match: bool,
-    /// The algorithm used to hash the names.
-    pub algorithm: Nsec3HashAlgorithm,
-    /// The salt used for hashing.
-    pub salt: &'q [u8],
-    /// The number of hashing iterations.
-    pub iterations: u16,
 }
 
 /// The kind of non-existence proof provided by the nameserver

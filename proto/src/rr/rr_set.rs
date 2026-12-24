@@ -176,6 +176,20 @@ impl RecordSet {
         }
     }
 
+    /// The answer this wildcard record set synthesizes for `name`, with its signatures.
+    ///
+    /// Unlike [`with_name`](Self::with_name), the RRSIGs are kept: their `labels` field
+    /// records that they cover a wildcard, so they remain valid under the expanded name
+    /// ([RFC 4035 section 5.3.2](https://datatracker.ietf.org/doc/html/rfc4035#section-5.3.2)).
+    pub fn expand_wildcard(&self, name: Name) -> Self {
+        let mut expanded = self.with_name(name.clone());
+        expanded.rrsigs = self.rrsigs.clone();
+        for rrsig in &mut expanded.rrsigs {
+            rrsig.name_labels = name.clone();
+        }
+        expanded
+    }
+
     /// Get the Time To Live for this record set
     ///
     /// Returns the TTL value which determines how long DNS resolvers
