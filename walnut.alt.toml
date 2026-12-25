@@ -1,0 +1,6 @@
+[[nameserver]]
+address = "127.0.0.1"
+connections = [{ protocol = "tcp", port = 8153 }, { protocol = "udp", port = 8153 }]
+
+[db]
+path = "sample.db"

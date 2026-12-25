@@ -25,7 +25,7 @@ ignore = [
 
 [licenses]
 unused-allowed-license = "allow"
-allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "ISC", "BSD-3-Clause", "CDLA-Permissive-2.0", "OpenSSL"]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "ISC", "BSD-3-Clause", "CDLA-Permissive-2.0", "OpenSSL", "CC0-1.0"]
 
 [bans]
 multiple-versions = "warn"
