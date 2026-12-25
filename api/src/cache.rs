@@ -1,5 +1,5 @@
 //! Browsing and flushing the recursive caches of a running `walnut-server`,
-//! through the database file it was given with `--cache`.
+//! through the database file set as `recursion.cache` in its configuration.
 
 use std::{path::PathBuf, str::FromStr as _, sync::Arc, time::Duration};
 
@@ -31,7 +31,7 @@ where
     let Some(path) = cache else {
         return Err((
             StatusCode::NOT_FOUND,
-            "No cache is configured. Set `cache.path` to the file given to walnut-server --cache",
+            "No cache is configured. Set `cache.path` to walnut-server's `recursion.cache` file",
         )
             .into_response());
     };
