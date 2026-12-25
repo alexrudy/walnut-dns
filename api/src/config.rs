@@ -39,7 +39,7 @@ impl Default for DatabaseConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// The file the server was given with `--cache`
+    /// The file set as `recursion.cache` for the server
     pub path: Option<String>,
 }
 
