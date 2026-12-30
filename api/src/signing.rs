@@ -56,7 +56,7 @@ impl Signing {
 
         #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
         if let Some(signer) = &self.signer {
-            return match signer.sign(connection, id, jiff::Timestamp::now()) {
+            return match signer.sign_edited(connection, id, jiff::Timestamp::now()) {
                 Ok(_) => Ok(Ok(())),
                 Err(SignError::Database(error)) => Err(error),
                 Err(SignError::Refused(why)) => Ok(Err(conflict(why))),

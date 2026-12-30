@@ -11,7 +11,7 @@ use walnut_dns::authority::{NxProofKind, Records as _};
 use walnut_dns::catalog::CatalogManager as _;
 use walnut_dns::database::{
     DnsSecKeyStore, KeyError, KeyProvider, KeyRole, KeyState, MasterKey, SignError, SqliteStore,
-    ZoneSettings, ZoneSigner, immediate, zone_status,
+    ZonePersistence, ZoneSettings, ZoneSigner, immediate, zone_status,
 };
 use walnut_proto::dnssec::rdata::DNSSECRData;
 use walnut_proto::rr::rdata::{A, SOA};
@@ -302,6 +302,69 @@ async fn settings_which_would_let_signatures_lapse_are_refused() {
         assert!(matches!(result, Err(SignError::Refused(_))), "{result:?}");
     }
     assert!(database.keys().is_empty());
+}
+
+/// Add a record which may be cached for `ttl`.
+fn add_cached_for(zone: &mut Zone, ttl: Duration) {
+    let ttl = u32::try_from(ttl.as_secs()).unwrap();
+    let address = RData::A(A::new(192, 0, 2, 1));
+    let record = Record::from_rdata(name("long.example.com."), ttl.into(), address);
+    zone.upsert(record, SerialNumber::from(1)).unwrap();
+}
+
+#[tokio::test]
+async fn loads_and_edits_with_ttls_which_outlast_signatures_are_refused() {
+    let mut database = Database::new().await;
+    database.enable(ZoneSettings::default(), false, Timestamp::now());
+    let (signer, id) = (database.signer.clone(), database.id);
+    let serial = database.zone().await.serial();
+
+    // Renewed with seven days to go.
+    let limit = DAY * 7 - Duration::from_secs(3600);
+    let mut long = zone(&[], ZoneType::Primary);
+    add_cached_for(&mut long, limit);
+    // The DNSKEY records which signing adds take their TTL from here.
+    let mut minimum = zone(&[], ZoneType::Primary);
+    let soa = walnut_proto::rr::RrKey::new(name("example.com."), RecordType::SOA);
+    let soa = minimum.get_mut(&soa).unwrap().records_mut().next().unwrap();
+    soa.rdata_mut().as_soa_mut().unwrap().minimum = limit.as_secs() as u32;
+
+    for replacement in [long, minimum] {
+        let result = immediate(&mut database.connection, |tx| {
+            signer.load(tx, replacement.clone(), Timestamp::now())
+        });
+        assert!(matches!(result, Err(SignError::Refused(_))), "{result:?}");
+
+        let result = immediate(&mut database.connection, |tx| {
+            let mut edited = replacement.clone();
+            edited.meta.id = id;
+            ZonePersistence::new(tx).upsert(&edited)?;
+            signer.sign_edited(tx, id, Timestamp::now())
+        });
+        assert!(matches!(result, Err(SignError::Refused(_))), "{result:?}");
+        assert_eq!(database.zone().await.serial(), serial);
+    }
+
+    let mut allowed = zone(&[], ZoneType::Primary);
+    add_cached_for(&mut allowed, limit - Duration::from_secs(1));
+    immediate(&mut database.connection, |tx| {
+        signer.load(tx, allowed, Timestamp::now())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_schedule_renews_a_zone_whose_ttls_are_too_long() {
+    let mut database = Database::new().await;
+    let start = Timestamp::now() - DAY * 8;
+    database.enable(ZoneSettings::default(), false, start);
+
+    let mut long = database.zone().await;
+    add_cached_for(&mut long, DAY * 30);
+    ZonePersistence::new(&database.connection)
+        .upsert(&long)
+        .unwrap();
+    assert_eq!(database.resign(Timestamp::now()), 1);
 }
 
 #[tokio::test]

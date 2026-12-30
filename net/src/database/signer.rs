@@ -165,11 +165,15 @@ fn check_settings(settings: &ZoneSettings, zone: &Zone) -> Result<(), SignError>
         return refused("resign-before must be shorter than the signature validity");
     }
     // A signature must not run out while a resolver may still cache it.
-    let needed = longest_ttl(zone) + MAX_RESIGN_INTERVAL;
+    let longest = longest_ttl(zone);
+    let needed = longest + MAX_RESIGN_INTERVAL;
     if settings.resign_before <= needed {
         return refused(format!(
-            "resign-before must be more than {}s: the longest TTL in the zone, and an hour \
-             for the schedule",
+            "the longest TTL in the zone, {}s, is too long for how it is signed: signatures \
+             could run out while still cached. resign-before is {}s, and must be more than \
+             {}s: that TTL, and an hour for the schedule",
+            longest.as_secs(),
+            settings.resign_before.as_secs(),
             needed.as_secs()
         ));
     }
@@ -255,8 +259,53 @@ impl ZoneSigner {
         }
     }
 
-    /// Sign a stored zone and store the result. This is the step which follows any change
-    /// to a zone's records. Returns `None` if DNSSEC is not enabled for the zone.
+    /// [`sign_in_memory`](Self::sign_in_memory), for a zone whose records have changed.
+    /// Refuses a zone whose TTLs are too long for its settings.
+    fn sign_edited_in_memory(
+        &self,
+        connection: &Connection,
+        zone: &mut Zone,
+        now: Timestamp,
+    ) -> Result<Option<SignReport>, SignError> {
+        let report = self.sign_in_memory(connection, zone, now)?;
+        // Checked once signed, since the records which signing adds have TTLs too: those of
+        // the DNSKEY records come from the SOA record.
+        if report.is_some()
+            && let Some(settings) = DnsSecKeyStore::new(connection).settings(zone.id())?
+        {
+            check_settings(&settings, zone)?;
+        }
+        Ok(report)
+    }
+
+    /// Sign a stored zone whose records have been edited, and store the result. This is the
+    /// step which follows any change to a zone's records. Returns `None` if DNSSEC is not
+    /// enabled for the zone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the zone cannot be signed, or if a TTL is so long that a
+    /// signature could run out while it is cached. Roll the transaction back.
+    pub fn sign_edited(
+        &self,
+        connection: &Connection,
+        id: ZoneID,
+        now: Timestamp,
+    ) -> Result<Option<SignReport>, SignError> {
+        let zones = ZonePersistence::new(connection);
+        let mut zone = zones.get(id)?;
+        let report = self.sign_edited_in_memory(connection, &mut zone, now)?;
+        if report.is_some() {
+            zones.upsert(&zone)?;
+        }
+        Ok(report)
+    }
+
+    /// Sign a stored zone again and store the result. Returns `None` if DNSSEC is not
+    /// enabled for the zone.
+    ///
+    /// Use [`sign_edited`](Self::sign_edited) after changing records. This does not check
+    /// their TTLs, since refusing to renew signatures would be worse than any TTL.
     ///
     /// # Errors
     ///
@@ -284,7 +333,9 @@ impl ZoneSigner {
     ///
     /// # Errors
     ///
-    /// Returns an error if the zone cannot be signed or stored. Roll the transaction back.
+    /// Returns an error if the zone cannot be signed or stored, or if it is signed and a TTL
+    /// is so long that a signature could run out while it is cached. Roll the transaction
+    /// back.
     pub fn load(
         &self,
         connection: &Connection,
@@ -301,7 +352,7 @@ impl ZoneSigner {
                 if zone.serial() <= held {
                     set_serial(&mut zone, held);
                 }
-                report = self.sign_in_memory(connection, &mut zone, now)?;
+                report = self.sign_edited_in_memory(connection, &mut zone, now)?;
             }
         }
         zones.replace(&name, &[&zone])?;
@@ -359,7 +410,7 @@ impl ZoneSigner {
             return refused("the zone has a combined key: changing to a split is not supported");
         }
 
-        match self.sign(connection, id, now)? {
+        match self.sign_edited(connection, id, now)? {
             Some(report) => Ok(report),
             None => refused("DNSSEC was not enabled"),
         }

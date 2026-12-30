@@ -832,6 +832,19 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn ttls_which_outlast_signatures_are_refused() {
+            let api = Api::signed(1).await;
+            let serial = api.verified().await.serial();
+            let mut record = input("www", "A", "192.0.2.1");
+            record["ttl"] = json!(7 * 86400);
+            let (status, body) = api.call("POST", "/records", json!({ "add": record })).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body.contains("TTL"), "{body}");
+            assert_eq!(api.verified().await.serial(), serial);
+            assert!(api.find("A").await.is_empty());
+        }
+
+        #[tokio::test]
         async fn generated_records_are_read_only() {
             let api = Api::signed(1).await;
             let serial = api.verified().await.serial();

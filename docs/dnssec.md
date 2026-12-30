@@ -55,7 +55,8 @@ out. Build both binaries with `--features cli,dnssec-ring` (or `dnssec-aws-lc-rs
 | `--sig-validity` | How long signatures last | 14 days |
 | `--resign-before` | Sign again when this close to expiry | half the validity |
 
-`--resign-before` must exceed the longest TTL in the zone by more than an hour.
+`--resign-before` must exceed the longest TTL in the zone by more than an hour, so that no
+signature runs out while it is cached. Loads and edits which would break this are refused.
 
 ## Changing keys
 
