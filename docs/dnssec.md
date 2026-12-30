@@ -36,7 +36,8 @@ out. Build both binaries with `--features cli,dnssec-ring` (or `dnssec-aws-lc-rs
 ## Day to day
 
 - **Editing a zone:** load it again, passing `--master-key-file`. It is signed in the same
-  transaction, with a serial above the one being served.
+  transaction, with a serial above the one being served. `walnut-api` does the same for
+  each edit, if it is given the master key: see [its README](../admin/README.md#dnssec).
 - **Checking it:** `dnssec status <zone>` shows when signatures expire. The server exports
   `walnut_dnssec_signature_expiry_seconds` and `walnut_dnssec_signings_total`; alert when
   the first is less than a few days ahead, or the second reports errors.

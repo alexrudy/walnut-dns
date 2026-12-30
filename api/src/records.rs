@@ -9,6 +9,7 @@ use axum::{
     http::{Response, StatusCode},
     response::IntoResponse,
 };
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use walnut_dns::{
     ZoneInfo as _,
@@ -20,7 +21,10 @@ use walnut_proto::{
     serialize::binary::BinEncodable as _,
 };
 
-use crate::zone::connected;
+use crate::{
+    signing::{Signing, is_generated},
+    zone::connected,
+};
 
 /// A record as shown to, and edited by, a person.
 #[derive(Debug, Serialize)]
@@ -33,6 +37,8 @@ struct RecordView {
     data: String,
     /// False when `data` can't be parsed back into the same record.
     editable: bool,
+    /// True for a record made by DNSSEC signing, which can't be changed or removed.
+    generated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,13 +73,13 @@ pub(crate) struct Change {
     replace: Option<SetInput>,
 }
 
-type Rejection = (StatusCode, String);
+pub(crate) type Rejection = (StatusCode, String);
 
 fn invalid(message: impl Into<String>) -> Rejection {
     (StatusCode::BAD_REQUEST, message.into())
 }
 
-fn conflict(message: impl Into<String>) -> Rejection {
+pub(crate) fn conflict(message: impl Into<String>) -> Rejection {
     (StatusCode::CONFLICT, message.into())
 }
 
@@ -96,10 +102,11 @@ pub(crate) fn to_text(rdata: &RData) -> String {
     }
 }
 
-fn view(record: &Record) -> RecordView {
+fn view(record: &Record, generated: bool) -> RecordView {
     let data = to_text(record.rdata());
-    let editable = RData::try_from_str(record.record_type(), &data)
-        .is_ok_and(|parsed| &parsed == record.rdata());
+    let editable = !generated
+        && RData::try_from_str(record.record_type(), &data)
+            .is_ok_and(|parsed| &parsed == record.rdata());
 
     RecordView {
         id: record.id().to_string(),
@@ -108,6 +115,7 @@ fn view(record: &Record) -> RecordView {
         ttl: record.ttl().into(),
         data,
         editable,
+        generated,
     }
 }
 
@@ -281,7 +289,34 @@ fn change_one(
     Ok(())
 }
 
-fn apply(zone: &mut Zone, change: Change) -> Result<(), Rejection> {
+/// Refuse to change records which signing would put back as they were.
+fn check_generated(zone: &Zone, change: &Change) -> Result<(), Rejection> {
+    let removed = change.remove.as_ref().and_then(|id| {
+        zone.records
+            .iter()
+            .find(|(_, set)| set.records(false).any(|r| r.id().to_string() == *id))
+            .map(|(key, _)| (key.name.clone(), key.record_type))
+    });
+    let added = change.add.as_ref().map(|r| (&r.name, &r.record_type));
+    let replaced = change.replace.as_ref().map(|r| (&r.name, &r.record_type));
+    let written = added
+        .into_iter()
+        .chain(replaced)
+        .map(|(name, record_type)| parse_key(zone, name, record_type))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (name, record_type) in written.into_iter().chain(removed) {
+        if is_generated(zone.name(), &name, record_type) {
+            return Err(conflict(format!(
+                "This zone is signed with DNSSEC, which manages its {record_type} records"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Apply a change, returning whether it made any difference.
+fn apply(zone: &mut Zone, change: Change) -> Result<bool, Rejection> {
     let apex = zone.name().clone();
     let soa_key = RrKey::new(apex.clone(), RecordType::SOA);
     let ns_key = RrKey::new(apex, RecordType::NS);
@@ -296,7 +331,7 @@ fn apply(zone: &mut Zone, change: Change) -> Result<(), Rejection> {
             replace: Some(set),
         } => {
             if !replace_set(zone, set, serial)? {
-                return Ok(());
+                return Ok(false);
             }
         }
         Change {
@@ -319,40 +354,62 @@ fn apply(zone: &mut Zone, change: Change) -> Result<(), Rejection> {
     if zone.serial() == serial {
         zone.increment_soa_serial();
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn list_records(
     State(manager): State<ConnectionManager>,
     Path(id): Path<ZoneID>,
 ) -> Result<impl IntoResponse, Response<Body>> {
-    let zone = connected(manager, move |conn| ZonePersistence::new(conn).get(id)).await?;
+    let (zone, signed) = connected(manager, move |conn| {
+        let tx = conn.transaction()?;
+        let zones = ZonePersistence::new(&tx);
+        Ok((zones.get(id)?, zones.is_signed_here(id)?))
+    })
+    .await?;
     let records: Vec<_> = zone
         .records
         .values()
         .flat_map(|set| set.records(false))
-        .map(view)
+        .map(|record| {
+            let generated =
+                signed && is_generated(zone.name(), record.name(), record.record_type());
+            view(record, generated)
+        })
         .collect();
     Ok(Json(records))
 }
 
 pub(crate) async fn change_record(
     State(manager): State<ConnectionManager>,
+    State(signing): State<Signing>,
     Path(id): Path<ZoneID>,
     Json(change): Json<Change>,
 ) -> Result<impl IntoResponse, Response<Body>> {
     let result = connected(manager, move |conn| {
-        let tx = conn.transaction()?;
+        // The whole zone is written back, so nothing else may write once it's read.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let zones = ZonePersistence::new(&tx);
         let mut zone = zones.get(id)?;
-        if let Err(rejection) = apply(&mut zone, change) {
+        if zones.is_signed_here(id)?
+            && let Err(rejection) = check_generated(&zone, &change)
+        {
             return Ok(Err(rejection));
+        }
+        match apply(&mut zone, change) {
+            Ok(true) => (),
+            // `apply` may have dropped signatures, so leave the stored zone alone.
+            Ok(false) => return Ok(Ok(())),
+            Err(rejection) => return Ok(Err(rejection)),
         }
         // `upsert` leaves stored records alone when the zone has none.
         if zone.is_empty() {
             RecordPersistence::new(&tx).delete_records_for_zone(&zone)?;
         }
         zones.upsert(&zone)?;
+        if let Err(rejection) = signing.sign(&tx, id)? {
+            return Ok(Err(rejection));
+        }
         tx.commit()?;
         Ok(Ok(()))
     })
@@ -375,12 +432,17 @@ mod tests {
 
     struct Api {
         _dir: tempfile::TempDir,
+        manager: ConnectionManager,
         router: Router,
         id: ZoneID,
     }
 
     impl Api {
         async fn new() -> Self {
+            Self::with_signing(Signing::default()).await
+        }
+
+        async fn with_signing(signing: Signing) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("test.db");
             let manager = crate::connect(path.to_str().unwrap()).await.unwrap();
@@ -398,7 +460,8 @@ mod tests {
 
             Self {
                 _dir: dir,
-                router: crate::zone::router().with_state(manager),
+                manager: manager.clone(),
+                router: crate::zone::router().with_state(crate::ZoneState { manager, signing }),
                 id,
             }
         }
@@ -638,5 +701,163 @@ mod tests {
         assert_eq!(api.serial().await, 3);
         assert_eq!(replace("NS", &["ns2", "ns3"]).await, StatusCode::NO_CONTENT);
         assert_eq!(api.find("NS").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refuses_to_edit_a_signed_zone_without_the_key() {
+        let api = Api::new().await;
+        let id = api.id;
+        connected(api.manager.clone(), move |conn| {
+            conn.execute(
+                "INSERT INTO zone_dnssec (zone_id, enabled, nx_proof, sig_validity, resign_before)
+                 VALUES (?1, TRUE, 1, 1209600, 604800)",
+                [id],
+            )
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(api.add("www", "A", "192.0.2.1").await, StatusCode::CONFLICT);
+        assert!(api.find("A").await.is_empty());
+        assert_eq!(api.serial().await, 1);
+    }
+
+    #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+    mod signed {
+        use std::sync::Arc;
+
+        use walnut_dns::database::{MasterKey, ZoneSettings, ZoneSigner, immediate};
+        use walnut_proto::dnssec::{Verifier as _, rdata::DNSSECRData};
+
+        use super::*;
+
+        fn signing(key: u8) -> Signing {
+            let key = MasterKey::from_bytes(&[key; 32]).unwrap();
+            Signing {
+                signer: Some(ZoneSigner::new(Arc::new(key))),
+            }
+        }
+
+        impl Api {
+            /// An API holding master key `held`, for a zone signed using key 1.
+            async fn signed(held: u8) -> Self {
+                let api = Self::with_signing(signing(held)).await;
+                let id = api.id;
+                connected(api.manager.clone(), move |conn| {
+                    let signer = signing(1).signer.unwrap();
+                    let now = jiff::Timestamp::now();
+                    immediate(conn, |tx| {
+                        signer.enable(tx, id, ZoneSettings::default(), false, now)
+                    })
+                    .unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                api
+            }
+
+            /// The stored zone, after checking the signature of every record set.
+            async fn verified(&self) -> Zone {
+                let id = self.id;
+                let zone = connected(self.manager.clone(), move |conn| {
+                    ZonePersistence::new(conn).get(id)
+                })
+                .await
+                .unwrap();
+
+                let key = RrKey::new(zone.name().clone(), RecordType::DNSKEY);
+                let keys = &zone.records[&key];
+                let RData::DNSSEC(DNSSECRData::DNSKEY(key)) =
+                    keys.records(false).next().unwrap().rdata()
+                else {
+                    panic!("not a DNSKEY");
+                };
+                for set in zone.records.values() {
+                    let rrsigs: Vec<_> = set.rrsigs().iter().collect();
+                    assert_eq!(rrsigs.len(), 1, "{} {}", set.name(), set.record_type());
+                    let RData::DNSSEC(DNSSECRData::RRSIG(rrsig)) = rrsigs[0].rdata() else {
+                        panic!("not an RRSIG");
+                    };
+                    key.verify_rrsig(set.name(), zone.dns_class(), rrsig, set.records(false))
+                        .unwrap_or_else(|e| panic!("{} {}: {e}", set.name(), set.record_type()));
+                }
+                zone
+            }
+        }
+
+        #[tokio::test]
+        async fn edits_are_signed() {
+            let api = Api::signed(1).await;
+            let mut serial = api.verified().await.serial().get();
+            let nsec = RrKey::new(
+                Name::from_str("www.example.com.").unwrap(),
+                RecordType::NSEC,
+            );
+
+            let set = |data: &[&str]| json!({ "replace": { "name": "www", "type": "A", "ttl": 300, "data": data } });
+            for (change, exists) in [
+                (json!({ "add": input("www", "A", "192.0.2.1") }), true),
+                (set(&["192.0.2.2", "192.0.2.3"]), true),
+                (set(&[]), false),
+                (json!({ "add": input("www", "CNAME", "@") }), true),
+            ] {
+                assert_eq!(api.change(change).await, StatusCode::NO_CONTENT);
+                let zone = api.verified().await;
+                assert!(zone.serial().get() > serial);
+                assert_eq!(zone.records.contains_key(&nsec), exists);
+                serial = zone.serial().get();
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unchanged_set_keeps_its_signatures() {
+            let api = Api::signed(1).await;
+            let set = json!({ "name": "www", "type": "A", "ttl": 300, "data": ["192.0.2.1"] });
+            let change = json!({ "replace": set });
+            assert_eq!(api.change(change.clone()).await, StatusCode::NO_CONTENT);
+            let serial = api.verified().await.serial();
+            assert_eq!(api.change(change).await, StatusCode::NO_CONTENT);
+            assert_eq!(api.verified().await.serial(), serial);
+        }
+
+        #[tokio::test]
+        async fn the_wrong_key_changes_nothing() {
+            let api = Api::signed(2).await;
+            let serial = api.verified().await.serial();
+            let status = api.add("www", "A", "192.0.2.1").await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(api.verified().await.serial(), serial);
+            assert!(api.find("A").await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn generated_records_are_read_only() {
+            let api = Api::signed(1).await;
+            let serial = api.verified().await.serial();
+            for record_type in ["DNSKEY", "NSEC"] {
+                let record = api.find(record_type).await[0].clone();
+                assert_eq!(record["generated"], true);
+                assert_eq!(record["editable"], false);
+                let status = api.change(json!({ "remove": record["id"] })).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{record_type}");
+
+                let set = json!({ "name": "@", "type": record_type, "data": [] });
+                let status = api.change(json!({ "replace": set })).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{record_type}");
+            }
+            assert_eq!(api.find("SOA").await[0]["generated"], false);
+            assert_eq!(api.verified().await.serial(), serial);
+        }
+
+        #[tokio::test]
+        async fn settings_keep_the_zone_signed() {
+            let api = Api::signed(1).await;
+            let patch = json!({ "zone_type": "Secondary" });
+            assert_eq!(api.call("PATCH", "", patch).await.0, StatusCode::CONFLICT);
+            let patch = json!({ "allow_axfr": true });
+            assert_eq!(api.call("PATCH", "", patch).await.0, StatusCode::NO_CONTENT);
+            assert!(api.verified().await.allow_axfr);
+        }
     }
 }

@@ -1,6 +1,6 @@
 use std::str::FromStr as _;
 
-use crate::records;
+use crate::{ZoneState, records, signing};
 use axum::{
     Json, Router,
     body::Body,
@@ -9,6 +9,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
+use rusqlite::TransactionBehavior;
 use serde::Deserialize;
 use tokio::task::spawn_blocking;
 use walnut_dns::{
@@ -70,15 +71,21 @@ async fn modify_zone(
         return Err(axum::http::StatusCode::BAD_REQUEST.into_response());
     }
 
-    connected(catalog, move |conn| {
-        let tx = conn.transaction()?;
+    let result = connected(catalog, move |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Err(rejection) = signing::check_settings(&tx, &zone)? {
+            return Ok(Err(rejection));
+        }
         ZonePersistence::new(&tx).upsert(&zone)?;
         tx.commit()?;
-        Ok(())
+        Ok(Ok(()))
     })
     .await?;
 
-    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+    Ok(match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(rejection) => rejection.into_response(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,21 +127,24 @@ async fn patch_zone(
     Path(id): Path<ZoneID>,
     Json(patch): Json<PatchZone>,
 ) -> Result<impl IntoResponse, Response<Body>> {
-    let status = connected(manager, move |conn| {
-        let tx = conn.transaction()?;
+    connected(manager, move |conn| {
+        // The whole zone is written back, so nothing else may write once it's read.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let zones = ZonePersistence::new(&tx);
         let mut zone = zones.get(id)?;
         // Changing the class would orphan every record, which keeps the old one.
         if patch.dns_class.is_some_and(|class| class != zone.dns_class) {
-            return Ok(StatusCode::CONFLICT);
+            return Ok(StatusCode::CONFLICT.into_response());
         }
         patch.apply(&mut zone);
+        if let Err(rejection) = signing::check_settings(&tx, &zone)? {
+            return Ok(rejection.into_response());
+        }
         zones.upsert(&zone)?;
         tx.commit()?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(StatusCode::NO_CONTENT.into_response())
     })
-    .await?;
-    Ok(status)
+    .await
 }
 
 /// A zone to create, along with what its SOA and NS records are built from.
@@ -233,7 +243,7 @@ async fn create_zone(
 
     let created = connected(manager, move |conn| {
         // Take the write lock before looking, so two requests can't both insert.
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let zones = ZonePersistence::new(&tx);
         if zones.all()?.iter().any(|name| name == zone.name()) {
             return Ok(Err(zone));
@@ -310,7 +320,7 @@ async fn find_zone(
     .map(Json)
 }
 
-pub(crate) fn router() -> Router<ConnectionManager> {
+pub(crate) fn router() -> Router<ZoneState> {
     Router::new()
         .route("/", get(list_all_zones).post(create_zone))
         .route("/list/{name}", get(list_zones))
@@ -355,7 +365,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
         let manager = crate::connect(path.to_str().unwrap()).await.unwrap();
-        let router = router().with_state(manager.clone());
+        let router = router().with_state(ZoneState {
+            manager: manager.clone(),
+            signing: Default::default(),
+        });
         (dir, manager, router)
     }
 
