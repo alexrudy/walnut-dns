@@ -132,3 +132,22 @@ pre-commit:
 [private]
 pre-commit-ci:
     SKIP=cargo-machete,fmt,check,clippy pre-commit run --color=always --all-files --show-diff-on-failure --hook-stage commit
+
+admin-dir := "target/admin"
+
+# Run the admin interface for development: walnut-api plus the vite dev server (proxying /api).
+# Pass a walnut-api config file, or a throwaway one is created under target/admin.
+admin config="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    config="{{config}}"
+    if [ -z "$config" ]; then
+        mkdir -p {{admin-dir}}
+        config="{{admin-dir}}/walnut-api.toml"
+        [ -f "$config" ] || printf '[db]\npath = "zones.db"\n\n[server]\nport = 8080\n' > "$config"
+    fi
+    [ -d admin/node_modules ] || npm --prefix admin ci
+    cargo +{{rust}} run -p walnut-api -- --config "$config" &
+    api=$!
+    trap 'kill $api 2>/dev/null || true' EXIT
+    npm --prefix admin run dev

@@ -1067,6 +1067,15 @@ impl RData {
 
     /// Parse RData from a string
     pub fn try_from_str(record_type: RecordType, s: &str) -> Result<Self, ParseError> {
+        Self::try_from_str_with_origin(record_type, s, None)
+    }
+
+    /// Parse RData from a string, resolving relative names and `@` against `origin`
+    pub fn try_from_str_with_origin(
+        record_type: RecordType,
+        s: &str,
+        origin: Option<&Name>,
+    ) -> Result<Self, ParseError> {
         let mut lexer = Lexer::new(s);
         let mut rdata = Vec::new();
 
@@ -1074,6 +1083,7 @@ impl RData {
             match token {
                 Token::List(list) => rdata.extend(list),
                 Token::CharData(s) => rdata.push(s),
+                Token::At if origin.is_some() => rdata.extend(origin.map(Name::to_string)),
                 Token::EOL | Token::Blank => (),
                 _ => {
                     return Err(ParseError::from(format!(
@@ -1083,7 +1093,7 @@ impl RData {
             }
         }
 
-        Self::from_tokens(record_type, rdata.iter().map(AsRef::as_ref), None)
+        Self::from_tokens(record_type, rdata.iter().map(AsRef::as_ref), origin)
     }
 
     /// Attempts to parse a stream of tokenized strs into the RData of the specified record type

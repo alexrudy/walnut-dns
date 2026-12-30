@@ -29,6 +29,7 @@ pub mod cache;
 pub mod delegation;
 #[cfg(feature = "__dnssec")]
 pub mod dnssec;
+pub mod inspect;
 pub mod journal;
 #[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
 mod keys;
