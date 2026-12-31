@@ -39,6 +39,24 @@ path.
 
 Both processes need to be able to write it.
 
+## DNSSEC
+
+To edit the records of zones signed with DNSSEC, build `walnut-api` with
+`--features dnssec-ring` (or `dnssec-aws-lc-rs`), and give it the master key which
+`walnut-server` uses:
+
+```toml
+[dnssec]
+master_key_file = "/etc/walnut/master.key"
+```
+
+Each edit is then signed as it is saved. Without the key, edits to signed zones are
+refused, and other zones work as usual. A relative path is read from the working
+directory, and the file must have mode 0600 or 0400, so `walnut-api` has to run as the
+user who owns it.
+
+Anyone who can reach the API can then have records signed, so take care over who can.
+
 ## Developing
 
 Run `walnut-api` (the feature isn't needed), then:

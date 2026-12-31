@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use axum::{response::IntoResponse, routing::get};
+use axum::{extract::FromRef, response::IntoResponse, routing::get};
 use walnut_dns::database::{ConnectionManager, SqliteStore};
 
 #[cfg(feature = "admin")]
@@ -10,7 +10,27 @@ mod admin;
 mod cache;
 pub mod config;
 mod records;
+mod signing;
 mod zone;
+
+/// What the zone routes share.
+#[derive(Debug, Clone)]
+struct ZoneState {
+    manager: ConnectionManager,
+    signing: signing::Signing,
+}
+
+impl FromRef<ZoneState> for ConnectionManager {
+    fn from_ref(state: &ZoneState) -> Self {
+        state.manager.clone()
+    }
+}
+
+impl FromRef<ZoneState> for signing::Signing {
+    fn from_ref(state: &ZoneState) -> Self {
+        state.signing.clone()
+    }
+}
 
 async fn healthz() -> impl IntoResponse {
     "ok"
@@ -26,12 +46,16 @@ async fn connect(path: &str) -> Result<ConnectionManager, Box<dyn std::error::Er
 }
 
 pub async fn serve(config: config::Config) -> Result<(), Box<dyn std::error::Error>> {
+    let signing = signing::Signing::new(config.dnssec.as_ref())?;
     let manager = connect(&config.db.path).await?;
     tracing::info!(path=%config.db.path, "Connected to database");
 
     let router = axum::Router::new()
         .route("/healthz", get(healthz))
-        .nest("/api/zone/", zone::router().with_state(manager))
+        .nest(
+            "/api/zone/",
+            zone::router().with_state(ZoneState { manager, signing }),
+        )
         .nest(
             "/api/cache",
             cache::router(config.cache.path.map(Into::into)),

@@ -40,6 +40,8 @@ export interface DnsRecord extends RecordInput {
 	id: string;
 	/** False when `data` can't be parsed back into the same record. */
 	editable: boolean;
+	/** True for a record made by DNSSEC signing, which can't be changed or removed. */
+	generated: boolean;
 }
 
 export interface Listing<T> {

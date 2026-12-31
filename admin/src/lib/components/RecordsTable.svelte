@@ -120,7 +120,7 @@
 										class="text-blue-700 hover:underline dark:text-blue-400">Edit</button
 									>
 								{/if}
-								{#if record.type !== 'SOA'}
+								{#if record.type !== 'SOA' && !record.generated}
 									<button
 										type="button"
 										onclick={() => remove(record)}

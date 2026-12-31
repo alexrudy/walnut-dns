@@ -6,6 +6,7 @@ use std::task::Poll;
 
 use tracing::trace;
 use walnut_proto::op::{Message, MessageType, OpCode, ResponseCode};
+use walnut_proto::rr::RecordType;
 
 use crate::authority::{LookupError, Search};
 use crate::cache::QueryLookup;
@@ -206,8 +207,23 @@ where
                     )));
                 }
             };
+            let dnssec_ok = query.extensions().is_some_and(|e| e.flags().dnssec_ok);
+            let query_type = query.query().query_type();
             let lookup = service.call(query).await.map_err(Into::into)?;
-            Ok(lookup.into())
+            let mut response = Message::from(lookup);
+            if !dnssec_ok {
+                // A cached or recursive answer may hold records which this client did not
+                // ask for (RFC 4035 section 3.2.1).
+                response.authorities.retain(|record| {
+                    let record_type = record.record_type();
+                    record_type == query_type
+                        || !matches!(
+                            record_type,
+                            RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3
+                        )
+                });
+            }
+            Ok(response)
         })
     }
 }

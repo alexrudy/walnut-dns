@@ -39,6 +39,18 @@ impl RRSIG {
         signer: &DnssecSigner,
     ) -> Result<Self, ProtocolError> {
         let expiration = inception + signer.sig_duration();
+        Self::from_rrset_with_expiration(rr_set, zone_class, inception, expiration, signer)
+    }
+
+    /// Creates a new RRSIG record data which expires at a given time, whatever the
+    /// signer's signature duration.
+    pub fn from_rrset_with_expiration(
+        rr_set: &RecordSet,
+        zone_class: DNSClass,
+        inception: Timestamp,
+        expiration: Timestamp,
+        signer: &DnssecSigner,
+    ) -> Result<Self, ProtocolError> {
         let input = SigInput::from_rrset(rr_set, expiration, inception, signer)?;
         let tbs = TBS::from_input(
             rr_set.name(),

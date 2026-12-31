@@ -101,6 +101,7 @@ impl LookupOptions {
 pub struct LookupRecords {
     options: LookupOptions,
     kind: LookupKind,
+    proofs: Vec<Arc<RecordSet>>,
 }
 
 impl Default for LookupRecords {
@@ -114,6 +115,7 @@ impl LookupRecords {
         Self {
             options: LookupOptions::default(),
             kind: LookupKind::Empty,
+            proofs: Vec::new(),
         }
     }
 
@@ -124,6 +126,7 @@ impl LookupRecords {
                 answers,
                 additionals: None,
             },
+            proofs: Vec::new(),
         }
     }
 
@@ -138,6 +141,7 @@ impl LookupRecords {
                 answers,
                 additionals: Some(additionals),
             },
+            proofs: Vec::new(),
         }
     }
 
@@ -147,10 +151,23 @@ impl LookupRecords {
         }
     }
 
+    /// Records for the authority section which back up this result: the NSEC or NSEC3
+    /// records of a signed zone, the DS of a referral, and the SOA when a CNAME chain
+    /// ends at something which does not exist.
+    pub fn proofs(&self) -> &[Arc<RecordSet>] {
+        &self.proofs
+    }
+
+    /// Set the [`proofs`](Self::proofs) of this result.
+    pub fn set_proofs(&mut self, proofs: Vec<Arc<RecordSet>>) {
+        self.proofs = proofs;
+    }
+
     pub fn soa(soa: Arc<RecordSet>, options: LookupOptions) -> Self {
         Self {
             options,
             kind: LookupKind::SOA(soa),
+            proofs: Vec::new(),
         }
     }
 
@@ -158,6 +175,7 @@ impl LookupRecords {
         Self {
             options,
             kind: LookupKind::AXFR { soa, records },
+            proofs: Vec::new(),
         }
     }
 
@@ -169,6 +187,7 @@ impl LookupRecords {
         Self {
             options,
             kind: LookupKind::Referral { ns, glue },
+            proofs: Vec::new(),
         }
     }
 
@@ -189,6 +208,7 @@ impl LookupRecords {
         Self {
             options,
             kind: LookupKind::ANY { rrsets, query_name },
+            proofs: Vec::new(),
         }
     }
 
@@ -314,17 +334,18 @@ impl<'r> IntoIterator for &'r LookupRecords {
                         .collect(),
                 )),
             },
+            // A transfer is a copy of the zone, signatures and all, DO or not.
             LookupKind::AXFR { soa, records } => LookupRecordIter {
                 inner: LookupIter::AXFRRecords {
-                    soa_start: Some(soa.records(self.options.dnssec_ok)),
+                    soa_start: Some(soa.records(true)),
                     records: RrsetRecordsIter::new(
                         records
                             .iter()
                             .rev()
-                            .map(|rrset| rrset.records(self.options.dnssec_ok))
+                            .map(|rrset| rrset.records(true))
                             .collect(),
                     ),
-                    soa_end: Some(soa.records(self.options.dnssec_ok)),
+                    soa_end: Some(soa.records(true)),
                 },
             },
             LookupKind::ANY { rrsets, query_name } => LookupRecordIter {

@@ -15,6 +15,10 @@ keywords.workspace = true
 [features]
 # Embed and serve the web admin interface. Build it first: see `admin/README.md`.
 admin = ["dep:rust-embed"]
+# Sign zones which have DNSSEC enabled when their records are edited. Without one of these,
+# such edits are refused.
+dnssec-aws-lc-rs = ["walnut-dns/dnssec-aws-lc-rs"]
+dnssec-ring = ["walnut-dns/dnssec-ring"]
 
 [dependencies]
 axum.workspace = true

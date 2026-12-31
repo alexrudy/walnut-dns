@@ -223,3 +223,83 @@ async fn read_zone_to_db() {
     assert_eq!(zones.len(), 1);
     assert!(zones[0].name().is_root());
 }
+
+/// Add a table which references zones, to see whether a zone's row survives.
+async fn reference_zones(store: &SqliteStore) {
+    let connection = store.connection().await.unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE reference (zone_id STRING REFERENCES zone (id) ON DELETE CASCADE);
+             INSERT INTO reference SELECT id FROM zone;",
+        )
+        .unwrap();
+}
+
+async fn references(store: &SqliteStore) -> i64 {
+    let connection = store.connection().await.unwrap();
+    connection
+        .query_row("SELECT count(*) FROM reference", [], |row| row.get(0))
+        .unwrap()
+}
+
+async fn ids(store: &SqliteStore, name: &Name) -> Vec<walnut_proto::rr::ZoneID> {
+    store
+        .find(name)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+        .iter()
+        .map(Zone::id)
+        .collect()
+}
+
+#[tokio::test]
+async fn upsert_keeps_referenced_zones() {
+    subscribe();
+    let catalog = SqliteStore::new_in_memory().await.unwrap();
+    let first = example_zone("example.com.");
+    let name = first.origin().clone();
+    catalog.upsert(name.clone(), &[&first]).await.unwrap();
+    reference_zones(&catalog).await;
+
+    catalog.upsert(name.clone(), &[&first]).await.unwrap();
+    assert_eq!(references(&catalog).await, 1, "row was replaced");
+
+    // A new zone ahead of an existing one is found first.
+    let second = example_zone("example.com.");
+    catalog
+        .upsert(name.clone(), &[&second, &first])
+        .await
+        .unwrap();
+    assert_eq!(ids(&catalog, &name).await, [second.id(), first.id()]);
+    assert_eq!(references(&catalog).await, 1);
+
+    catalog.upsert(name.clone(), &[&second]).await.unwrap();
+    assert_eq!(ids(&catalog, &name).await, [second.id()]);
+    assert_eq!(references(&catalog).await, 0, "dropped zone was kept");
+}
+
+#[tokio::test]
+async fn load_replaces_zone_of_the_same_name() {
+    subscribe();
+    let catalog = SqliteStore::new_in_memory().await.unwrap();
+    let first = example_zone("example.com.");
+    let name = first.origin().clone();
+    assert_eq!(catalog.load(first.clone()).await.unwrap(), first.id());
+    reference_zones(&catalog).await;
+
+    // As left behind by loading twice before `load` replaced zones.
+    catalog.insert(&example_zone("example.com.")).await.unwrap();
+    assert_eq!(ids(&catalog, &name).await.len(), 2);
+
+    let mut reloaded = example_zone("EXAMPLE.com.");
+    reloaded.set_allow_axfr(true);
+    assert_eq!(catalog.load(reloaded).await.unwrap(), first.id());
+
+    let zones = catalog.find(&name).await.unwrap().unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].id(), first.id());
+    assert!(zones[0].allow_axfr());
+    assert_eq!(zones[0].records().count(), 1);
+    assert_eq!(references(&catalog).await, 1);
+}

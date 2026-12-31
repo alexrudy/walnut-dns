@@ -6,3 +6,8 @@ listen = "127.0.0.1:8053"
 
 # How to answer queries of type ANY (RFC 8482): "full", "minimal", "hinfo" or "notimp"
 any_policy = "full"
+
+# Keep signed zones signed (docs/dnssec.md). Without this table their signatures run out.
+# [dnssec]
+# master_key_file = "/etc/walnut/master.key"
+# interval = "1m"

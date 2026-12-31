@@ -1,11 +1,11 @@
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 use crate::{
-    rr::{DNSClass, Name, RrKey, rdata},
-    serialize::text::Parser,
+    rr::{DNSClass, Name, RecordType, RrKey, rdata},
+    serialize::{binary::BinEncodable as _, text::Parser},
 };
 use rusqlite::{ToSql, types::FromSql};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::serialize::sqlite::FromRow;
 
@@ -374,6 +374,45 @@ impl Zone {
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
+
+    /// Attach an RRSIG record to the RRset which it covers.
+    ///
+    /// Signatures are held with the records they sign, never as an RRset of their own.
+    /// Since changing an RRset discards its signatures, add them after the records.
+    ///
+    /// Returns `false` if the signature was not added, because the zone has no records
+    /// for it to cover, or because it is already attached.
+    pub fn attach_rrsig(&mut self, rrsig: Record) -> bool {
+        attach_rrsig(&mut self.records, rrsig)
+    }
+}
+
+fn attach_rrsig(records: &mut BTreeMap<RrKey, RecordSet>, rrsig: Record) -> bool {
+    // The type covered is the first field of the RDATA (RFC 4034 section 3.1). Reading it
+    // from the wire form works whether or not DNSSEC support is compiled in.
+    let covered = match rrsig.rdata().to_bytes().as_deref() {
+        Ok(&[high, low, ..]) => RecordType::from(u16::from_be_bytes([high, low])),
+        _ => {
+            warn!(name = %rrsig.name(), "ignoring malformed RRSIG");
+            return false;
+        }
+    };
+
+    let key = RrKey::new(rrsig.name().clone(), covered);
+    let Some(rrset) = records.get_mut(&key).filter(|rrset| !rrset.is_empty()) else {
+        warn!(name = %rrsig.name(), %covered, "ignoring RRSIG which covers no records");
+        return false;
+    };
+
+    if rrset
+        .rrsigs()
+        .iter()
+        .any(|existing| existing.rdata() == rrsig.rdata())
+    {
+        return false;
+    }
+
+    rrset.insert_rrsig(rrsig).is_ok()
 }
 
 impl FromRow for Zone {
@@ -457,7 +496,7 @@ mod serde_records {
 
     use serde::{de, ser::SerializeSeq as _};
 
-    use crate::rr::{Record, RecordSet, RrKey};
+    use crate::rr::{Record, RecordSet, RecordType, RrKey};
 
     type RecordsData = BTreeMap<RrKey, RecordSet>;
 
@@ -493,7 +532,14 @@ mod serde_records {
                 A: serde::de::SeqAccess<'de>,
             {
                 let mut records = RecordsData::default();
+                // Attached once every RRset is complete, whatever order they arrive in.
+                let mut rrsigs = Vec::new();
                 while let Some(record) = seq.next_element::<Record>()? {
+                    if record.record_type() == RecordType::RRSIG {
+                        rrsigs.push(record);
+                        continue;
+                    }
+
                     let key = RrKey::new(record.name().clone(), record.record_type());
 
                     match records.entry(key) {
@@ -507,6 +553,9 @@ mod serde_records {
                             entry.insert(RecordSet::from_record(record.name().clone(), record));
                         }
                     }
+                }
+                for rrsig in rrsigs {
+                    super::attach_rrsig(&mut records, rrsig);
                 }
                 Ok(records)
             }
@@ -630,5 +679,32 @@ mod tests {
         eprintln!("{}", serde_json::to_string_pretty(&zone).unwrap());
 
         assert_eq!(serialized, expected);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serde_attaches_rrsigs() {
+        use crate::rr::{RData, rdata::NULL};
+
+        let name = create_test_name();
+        let mut zone = Zone::empty(name.clone(), create_test_soa(), ZoneType::Primary, false);
+        // Only the type covered is read, so the rest of the signature can be anything.
+        let rrsig = Record::from_rdata(
+            name.clone(),
+            TimeToLive::from(3600),
+            RData::Unknown {
+                code: RecordType::RRSIG,
+                rdata: NULL::with(vec![0, 6, 1, 2, 3]),
+            },
+        );
+        assert!(zone.attach_rrsig(rrsig.clone()));
+        assert!(!zone.attach_rrsig(rrsig), "attached twice");
+
+        let json = serde_json::to_string(&zone).unwrap();
+        let zone: Zone = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(zone.records.len(), 1, "no RRSIG RRset");
+        let soa = &zone.records[&RrKey::new(name, RecordType::SOA)];
+        assert_eq!(soa.rrsigs().len(), 1);
     }
 }

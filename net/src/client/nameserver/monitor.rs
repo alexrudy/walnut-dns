@@ -292,8 +292,8 @@ impl Drop for ActivityGuard {
     }
 }
 
-/// The stats of a channel at one moment. Unlike [`ConnectionStats`] this does
-/// not change, so it has a consistent ordering: healthiest first, then
+/// The stats of a channel at one moment. Unlike the live statistics,
+/// this does not change, so it has a consistent ordering: healthiest first, then
 /// least busy, then fastest.
 #[derive(Debug, Clone, Copy)]
 pub struct StatsSnapshot {

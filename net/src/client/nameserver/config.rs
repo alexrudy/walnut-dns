@@ -83,13 +83,13 @@ impl TransportFilter {
 pub struct HealthConfig {
     /// How long a transport which failed stays at the bottom of the order,
     /// before it is given another chance.
-    #[serde(deserialize_with = "humantime_serde::deserialize")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub failure_backoff: Duration,
 
     /// How long to wait for a response over one transport, covering connecting
     /// and handshaking as well as the response. A transport which times out is
     /// treated as failed, and the nameserver moves on to its next one.
-    #[serde(deserialize_with = "humantime_serde::deserialize")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub request_timeout: Duration,
 }
 

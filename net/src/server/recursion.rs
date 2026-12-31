@@ -55,7 +55,7 @@ pub struct RecursionConfig {
 
     /// The longest a single resolution may take, with all its sub-queries.
     /// Written like `"10s"` in config.
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration")]
     pub timeout: Duration,
 }
 

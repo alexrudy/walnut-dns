@@ -9,6 +9,7 @@ pub struct Config {
     pub db: DatabaseConfig,
     pub server: ServerConfig,
     pub cache: CacheConfig,
+    pub dnssec: Option<DnssecConfig>,
 }
 
 impl Config {
@@ -41,6 +42,13 @@ impl Default for DatabaseConfig {
 pub struct CacheConfig {
     /// The file set as `recursion.cache` for the server
     pub path: Option<String>,
+}
+
+/// How to sign zones which have DNSSEC enabled when they are edited.
+#[derive(Debug, Deserialize)]
+pub struct DnssecConfig {
+    /// The file set as `dnssec.master_key_file` for the server
+    pub master_key_file: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]

@@ -51,6 +51,9 @@ mod config;
 mod doh;
 #[path = "server/limits.rs"]
 mod limits;
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+#[path = "server/signing.rs"]
+mod signing;
 #[path = "server/sockets.rs"]
 mod sockets;
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
@@ -148,6 +151,8 @@ async fn server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let connection = rusqlite::Connection::open(&config.database)?;
     let store = SqliteStore::new(connection.into()).await?;
+    // Held until the server stops, as the schedule runs as long as it does.
+    let _signing = start_signing(&config, &store).await?;
     let catalog = Catalog::new(store).with_any_policy(config.any_policy);
 
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
@@ -395,6 +400,44 @@ async fn server(
     futures::future::try_join_all(servers).await?;
     println!("...end");
     Ok(())
+}
+
+/// Start signing zones on schedule, if there is a `[dnssec]` table.
+#[cfg(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs"))]
+async fn start_signing(
+    config: &Config,
+    store: &SqliteStore,
+) -> Result<Option<signing::Schedule>, Box<dyn std::error::Error>> {
+    use walnut_dns::database::{DnsSecKeyStore, MAX_RESIGN_INTERVAL};
+
+    let Some(section) = &config.dnssec else {
+        let connection = store.connection().await?;
+        let signed = DnsSecKeyStore::new(&connection).enabled_zones()?.len();
+        if signed > 0 {
+            tracing::warn!(
+                zones = signed,
+                "there are signed zones but no [dnssec] table: their signatures will expire"
+            );
+        }
+        return Ok(None);
+    };
+
+    if section.interval.is_zero() || section.interval > MAX_RESIGN_INTERVAL {
+        return Err("the [dnssec] interval must be more than nothing, and at most an hour".into());
+    }
+    let schedule = signing::start(&config.database, &section.master_key_file, section.interval);
+    Ok(Some(schedule.await?))
+}
+
+#[cfg(not(any(feature = "dnssec-ring", feature = "dnssec-aws-lc-rs")))]
+async fn start_signing(
+    config: &Config,
+    _store: &SqliteStore,
+) -> Result<Option<()>, Box<dyn std::error::Error>> {
+    match config.dnssec {
+        Some(_) => Err("this server was built without DNSSEC support".into()),
+        None => Ok(None),
+    }
 }
 
 /// Colour the log only for a person at a terminal: not in a file or a pipe, and not when

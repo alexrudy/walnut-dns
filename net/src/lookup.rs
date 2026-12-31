@@ -483,7 +483,7 @@ impl QueryLookup {
             .find(|rr| matches!(rr.record_type(), RecordType::SOA))
     }
 
-    /// Returns authority records (nameservers, SOA, etc.).
+    /// Returns authority records (nameservers, SOA, DNSSEC proofs, etc.).
     ///
     /// # Returns
     ///
@@ -492,7 +492,12 @@ impl QueryLookup {
         self.records.authorities.iter().filter(|r| {
             matches!(
                 r.record_type(),
-                RecordType::SOA | RecordType::NS | RecordType::DS
+                RecordType::SOA
+                    | RecordType::NS
+                    | RecordType::DS
+                    | RecordType::RRSIG
+                    | RecordType::NSEC
+                    | RecordType::NSEC3
             )
         })
     }

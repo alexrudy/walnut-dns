@@ -25,7 +25,7 @@ pub struct RetryConfig {
 
     /// The longest the whole exchange, with all its retries, may take.
     /// Written like `"5s"` in config.
-    #[serde(deserialize_with = "humantime_serde::deserialize")]
+    #[serde(deserialize_with = "crate::duration::deserialize")]
     pub timeout: Duration,
 }
 
