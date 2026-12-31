@@ -1,0 +1,15 @@
+# /etc/systemd/system/walnut-dns.socket
+
+[Unit]
+Description=Walnut DNS server sockets
+
+[Socket]
+# UDP and TCP on all IPv4 and IPv6 addresses. If something else holds port 53
+# (often systemd-resolved, on 127.0.0.53), give one of this host's addresses
+# instead, like 192.0.2.10:53.
+ListenDatagram=53
+ListenStream=53
+BindIPv6Only=both
+
+[Install]
+WantedBy=sockets.target

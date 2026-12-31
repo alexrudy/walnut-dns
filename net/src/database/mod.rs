@@ -17,8 +17,10 @@ use crate::catalog::{CatalogError, CatalogManager, CatalogStore};
 use walnut_proto::rr::{Name, Zone, ZoneID};
 
 pub mod cache;
+pub mod delegation;
 #[cfg(feature = "__dnssec")]
 pub mod dnssec;
+pub mod inspect;
 pub mod journal;
 
 #[cfg(feature = "pool")]
@@ -41,10 +43,13 @@ pub use self::record::RecordPersistence;
 pub use self::zone::ZonePersistence;
 pub use walnut_proto::serialize::sqlite::FromRow;
 
-pub(crate) const MONARCH: StaticMonarchConfiguration<1> = StaticMonarchConfiguration {
+pub(crate) const MONARCH: StaticMonarchConfiguration<2> = StaticMonarchConfiguration {
     name: "walnut",
     enable_foreign_keys: true,
-    migrations: [include_str!("../migrations/01.zone.sql")],
+    migrations: [
+        include_str!("../migrations/01.zone.sql"),
+        include_str!("../migrations/02.delegation.sql"),
+    ],
 };
 
 /// Provides access to a (possibly) pooled connection
@@ -83,11 +88,17 @@ impl From<self::pool::Pool> for ConnectionManager {
 impl ConnectionManager {
     /// Get the underlying conneciton
     pub async fn get(&self) -> Result<Connection<'_>> {
-        match &self.inner {
+        // The time to get a connection is the time spent behind other users
+        // of the database, which is what contention looks like.
+        let started = std::time::Instant::now();
+        let connection = match &self.inner {
             #[cfg(feature = "pool")]
             InnerConnectionManager::Pool(pool) => pool.get().await.map(Connection::pool),
             InnerConnectionManager::Single(locked) => Ok(Connection::single(locked.lock())),
-        }
+        };
+        ::metrics::histogram!(crate::telemetry::SQLITE_WAIT_SECONDS)
+            .record(started.elapsed().as_secs_f64());
+        connection
     }
 
     pub async fn get_owned(&self) -> Result<Connection<'static>> {

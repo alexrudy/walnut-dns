@@ -30,6 +30,17 @@ pub enum DnsClientError {
     #[error("Connection closed")]
     Closed,
 
+    #[error("Request timed out")]
+    Timeout,
+
+    #[error("Invalid response: {0}")]
+    InvalidResponse(String),
+
+    #[error(
+        "Response did not preserve the case of the query name: sent {sent}, received {received}"
+    )]
+    CaseMismatch { sent: String, received: String },
+
     #[error("Unavailalbe: {0}")]
     Unavailable(String),
 
@@ -38,6 +49,25 @@ pub enum DnsClientError {
 
     #[error("Too many CNAME lookups attempted: {0}")]
     CNameLimitExceeded(usize),
+}
+
+impl DnsClientError {
+    /// Did the request fail because of the transport, rather than because of the server's answer?
+    ///
+    /// A well-formed answer from the server (even an error response) will not
+    /// change by asking again, but a failed transport may succeed over another one.
+    pub fn is_transport_failure(&self) -> bool {
+        matches!(
+            self,
+            DnsClientError::Transport(_)
+                | DnsClientError::Protocol(_)
+                | DnsClientError::Service(_)
+                | DnsClientError::Closed
+                | DnsClientError::Timeout
+                | DnsClientError::InvalidResponse(_)
+                | DnsClientError::Unavailable(_)
+        )
+    }
 }
 
 impl From<CodecError> for DnsClientError {
@@ -64,7 +94,15 @@ where
         match error {
             ConnectionError::Connecting(error) => DnsClientError::Transport(error.into()),
             ConnectionError::Handshaking(error) => DnsClientError::Protocol(error.into()),
-            ConnectionError::Service(error) => DnsClientError::Service(error.into()),
+            // The connection's own errors are already `DnsClientError`s, which
+            // the connection manager boxes. Unbox them rather than nesting.
+            ConnectionError::Service(error) => {
+                let error: BoxError = error.into();
+                match error.downcast::<DnsClientError>() {
+                    Ok(error) => *error,
+                    Err(error) => DnsClientError::Service(error),
+                }
+            }
             ConnectionError::Unavailable => {
                 DnsClientError::Unavailable("UDP Connection not possible".into())
             }

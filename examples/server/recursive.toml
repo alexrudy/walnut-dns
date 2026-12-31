@@ -1,0 +1,15 @@
+# Serve the demo zone, and resolve everything else for loopback clients:
+# `just serve-recursive`
+database = "../../target/demo/zones.db"
+listen = "127.0.0.1:8053"
+
+# Prometheus metrics. Off unless set; bind it to a private address.
+metrics_address = "127.0.0.1:9153"
+
+# Having this table turns recursion on.
+[recursion]
+# Who may recurse. This replaces the default, which is loopback only.
+allow = ["127.0.0.0/8", "::1/128"]
+timeout = "10s"
+# Leave out to cache in memory.
+cache = "../../target/demo/cache.db"

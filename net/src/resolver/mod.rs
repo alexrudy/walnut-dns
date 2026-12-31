@@ -34,7 +34,8 @@ where
         &mut self,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        todo!()
+        // The catalog is cheap to clone and has no backpressure of its own.
+        std::task::Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, req: DnsQuery) -> Self::Future {

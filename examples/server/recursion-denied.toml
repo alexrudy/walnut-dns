@@ -1,0 +1,7 @@
+# Only 10.0.0.0/8 may recurse, so loopback is refused anything not in the zone:
+# `just serve-recursive-denied`
+database = "../../target/demo/zones.db"
+listen = "127.0.0.1:8053"
+
+[recursion]
+allow = ["10.0.0.0/8"]

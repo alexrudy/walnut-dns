@@ -52,7 +52,7 @@ impl<Req, Res> DnsCodec<Req, Res> {
             #[cfg(feature = "tls")]
             Protocol::Tls => (true, Some(u16::MAX)),
             Protocol::Udp => (false, Some(MAX_RECEIVE_BUFFER_SIZE as u16)),
-            #[cfg(feature = "h2")]
+            #[cfg(feature = "http")]
             Protocol::Https => (false, None),
         };
 
@@ -121,7 +121,7 @@ impl MessageDecoded<Decoded<Message>> {
     pub fn with_address(self, addr: SocketAddr, protocol: Protocol) -> DnsRequest {
         match self {
             MessageDecoded::Message(message_request) => DnsRequest::Message(Request {
-                message: message_request,
+                message: message_request.with_peer(addr),
                 protocol,
                 src: addr,
             }),
@@ -262,15 +262,23 @@ where
             let mut encoder = BinEncoder::new(&mut buffer);
 
             // Set an appropriate maximum on the encoder.
-            if let Some(max_size) = if self.length_delimited {
-                if let Some(edns) = req.extensions() {
-                    Some(edns.max_payload())
-                } else {
-                    self.max_message_size
-                }
-            } else {
+            //
+            // Stream transports (TCP/TLS) are limited only by the 16-bit length prefix.
+            // Datagram transports (UDP) are limited to the size negotiated for the
+            // message: the EDNS payload size if it carries an OPT record (RFC 6891), or
+            // 512 bytes otherwise (RFC 1035), and never more than the codec's own limit.
+            // For responses, the EDNS layer sets the OPT payload size to the value
+            // negotiated with the client, so it is the single source of truth here.
+            let max_size = if self.length_delimited {
                 self.max_message_size
-            } {
+            } else {
+                self.max_message_size.map(|limit| {
+                    let negotiated = req.extensions().map_or(512, |edns| edns.max_payload());
+                    negotiated.min(limit)
+                })
+            };
+
+            if let Some(max_size) = max_size {
                 trace!("setting max size: {max_size}");
                 encoder.set_max_size(max_size);
             }
@@ -349,12 +357,12 @@ where
                 let mut decoder = BinDecoder::new(&src[..length]);
                 match Header::read(&mut decoder) {
                     Ok(header) => {
-                        debug!("Failed to parse message, sending error: {error}");
+                        debug!(%error, "failed to parse message, sending error");
                         src.advance(length);
                         Ok(Some(MessageDecoded::Failed(header, ResponseCode::FormErr)))
                     }
                     Err(_) => {
-                        debug!("Failed to parse header: {error}");
+                        debug!(%error, "failed to parse header");
                         // Consume the bad message, otherwise the next decode reads the same bytes again.
                         src.advance(length);
                         Err(CodecError::DropMessage(error, length))
@@ -420,5 +428,111 @@ mod tests {
             other => panic!("expected the query after the malformed message, got {other:?}"),
         }
         assert!(buffer.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use std::net::Ipv4Addr;
+    use std::str::FromStr;
+
+    use bytes::BytesMut;
+    use tokio_util::codec::Encoder;
+    use walnut_proto::op::{Edns, Message, MessageType, OpCode, Query};
+    use walnut_proto::rr::rdata::A;
+    use walnut_proto::rr::{Name, RData, Record, RecordType};
+
+    use super::*;
+
+    /// A response with enough A records to need ~1.7KB on the wire.
+    fn big_response(edns_payload: Option<u16>) -> Message {
+        let name = Name::from_str("big.example.com.").unwrap();
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(name.clone(), RecordType::A));
+        for i in 0..100u8 {
+            message.add_answer(Record::from_rdata(
+                name.clone(),
+                300.into(),
+                RData::A(A(Ipv4Addr::new(10, 0, 0, i))),
+            ));
+        }
+        if let Some(size) = edns_payload {
+            let mut edns = Edns::new();
+            edns.set_max_payload(size);
+            message.set_edns(edns);
+        }
+        message
+    }
+
+    fn encode(protocol: Protocol, message: Message) -> Message {
+        let mut codec: DnsCodec<Message, Message> = DnsCodec::new_for_protocol(protocol);
+        let mut dst = BytesMut::new();
+        codec.encode(message, &mut dst).unwrap();
+        // Strip the length prefix on stream transports.
+        let bytes = if matches!(protocol, Protocol::Tcp) {
+            &dst[2..]
+        } else {
+            &dst[..]
+        };
+        Message::from_vec(bytes).unwrap()
+    }
+
+    #[test]
+    fn udp_without_edns_is_limited_to_512() {
+        let wire = {
+            let mut codec: DnsCodec<Message, Message> = DnsCodec::new_for_protocol(Protocol::Udp);
+            let mut dst = BytesMut::new();
+            codec.encode(big_response(None), &mut dst).unwrap();
+            dst
+        };
+        assert!(wire.len() <= 512, "got {} bytes", wire.len());
+        let decoded = Message::from_vec(&wire).unwrap();
+        assert!(decoded.metadata.truncation, "TC must be set");
+    }
+
+    #[test]
+    fn udp_honors_negotiated_edns_size() {
+        let decoded = encode(Protocol::Udp, big_response(Some(4096)));
+        assert!(!decoded.metadata.truncation);
+        assert_eq!(decoded.answers.len(), 100);
+
+        let decoded = encode(Protocol::Udp, big_response(Some(1232)));
+        assert!(decoded.metadata.truncation);
+        assert!(decoded.answers.len() < 100);
+    }
+
+    #[test]
+    fn tcp_is_not_limited_by_edns() {
+        let decoded = encode(Protocol::Tcp, big_response(None));
+        assert!(!decoded.metadata.truncation);
+        assert_eq!(decoded.answers.len(), 100);
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn decoded() -> MessageDecoded<Decoded<Message>> {
+        MessageDecoded::Message(Decoded::new(Message::query(), Bytes::new()))
+    }
+
+    #[test]
+    fn with_address_records_the_peer() {
+        let addr: SocketAddr = "192.0.2.7:5300".parse().unwrap();
+        let DnsRequest::Message(request) = decoded().with_address(addr, Protocol::Udp) else {
+            panic!("expected a message");
+        };
+        assert_eq!(request.message.peer(), Some(addr));
+        assert_eq!(request.src, addr);
+    }
+
+    #[test]
+    fn without_address_has_no_peer() {
+        let DnsRequest::Message(request) = decoded().without_address(Protocol::Tcp) else {
+            panic!("expected a message");
+        };
+        assert_eq!(request.message.peer(), None);
     }
 }

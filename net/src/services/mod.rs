@@ -1,5 +1,5 @@
 pub mod edns;
-#[cfg(any(feature = "h2-ring", feature = "h2-aws-lc"))]
+#[cfg(feature = "http")]
 pub mod http;
 
 // Needed services:

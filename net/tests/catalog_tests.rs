@@ -525,7 +525,7 @@ async fn test_axfr_refused() {
 
 // TODO: these should be moved to the battery tests
 #[tokio::test]
-async fn test_cname_additionals() {
+async fn test_cname_chain_is_followed() {
     subscribe();
 
     let example = create_example();
@@ -556,25 +556,24 @@ async fn test_cname_additionals() {
     assert_eq!(result.message_type, MessageType::Response);
     assert_eq!(result.response_code, ResponseCode::NoError);
 
+    // The chain is followed, and the whole of it is in the answer section.
     let answers: &[Record] = &result.answers;
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers.first().unwrap().record_type(), RecordType::CNAME);
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0].record_type(), RecordType::CNAME);
     assert_eq!(
-        answers.first().unwrap().data(),
+        answers[0].data(),
         &RData::CNAME(CNAME(Name::from_str("www.example.com.").unwrap()))
     );
-
-    let additionals: &[Record] = &result.additionals;
-    assert!(!additionals.is_empty());
-    assert_eq!(additionals.first().unwrap().record_type(), RecordType::A);
     assert_eq!(
-        additionals.first().unwrap().data(),
-        &RData::A(A::new(93, 184, 215, 14))
+        answers[1].name(),
+        &Name::from_str("www.example.com.").unwrap()
     );
+    assert_eq!(answers[1].data(), &RData::A(A::new(93, 184, 215, 14)));
+    assert!(result.additionals.is_empty());
 }
 
 #[tokio::test]
-async fn test_multiple_cname_additionals() {
+async fn test_multiple_cname_chain_is_followed() {
     subscribe();
 
     let example = create_example();
@@ -605,31 +604,15 @@ async fn test_multiple_cname_additionals() {
     assert_eq!(result.response_code, ResponseCode::NoError);
 
     let answers: &[Record] = &result.answers;
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers.first().unwrap().record_type(), RecordType::CNAME);
+    assert_eq!(answers.len(), 3);
     assert_eq!(
-        answers.first().unwrap().data(),
+        answers[0].data(),
         &RData::CNAME(CNAME(Name::from_str("alias.example.com.").unwrap()))
     );
-
-    // we should have the intermediate record
-    let additionals: &[Record] = &result.additionals;
-    assert!(!additionals.is_empty());
     assert_eq!(
-        additionals.first().unwrap().record_type(),
-        RecordType::CNAME
-    );
-    assert_eq!(
-        additionals.first().unwrap().data(),
+        answers[1].data(),
         &RData::CNAME(CNAME(Name::from_str("www.example.com.").unwrap()))
     );
-
-    // final record should be the actual
-    let additionals: &[Record] = &result.additionals;
-    assert!(!additionals.is_empty());
-    assert_eq!(additionals.last().unwrap().record_type(), RecordType::A);
-    assert_eq!(
-        additionals.last().unwrap().data(),
-        &RData::A(A::new(93, 184, 215, 14))
-    );
+    assert_eq!(answers[2].data(), &RData::A(A::new(93, 184, 215, 14)));
+    assert!(result.additionals.is_empty());
 }

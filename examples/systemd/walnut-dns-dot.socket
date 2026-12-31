@@ -1,0 +1,16 @@
+# /etc/systemd/system/walnut-dns-dot.socket
+#
+# DNS over TLS. Optional: see "DNS over TLS" in README.md.
+
+[Unit]
+Description=Walnut DNS server socket for DNS over TLS
+
+[Socket]
+ListenStream=853
+BindIPv6Only=both
+# Marks this socket as the TLS one.
+FileDescriptorName=dot
+Service=walnut-dns.service
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,21 @@
+# /etc/systemd/system/walnut-dns-doh.socket
+#
+# DNS over HTTP, without TLS, for a reverse proxy. Optional: see "DNS over HTTPS"
+# in README.md.
+
+[Unit]
+Description=Walnut DNS server socket for DNS over HTTPS
+
+[Socket]
+ListenStream=/run/walnut-dns/doh.sock
+# Only the proxy may connect: whoever can is believed about who the client is.
+# www-data is nginx on Debian; Caddy usually runs as caddy.
+SocketGroup=www-data
+SocketMode=0660
+# Or a port, with the proxy listed in trusted_proxies:
+# ListenStream=127.0.0.1:8453
+FileDescriptorName=doh
+Service=walnut-dns.service
+
+[Install]
+WantedBy=sockets.target

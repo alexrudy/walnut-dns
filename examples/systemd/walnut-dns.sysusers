@@ -1,0 +1,2 @@
+# /etc/sysusers.d/walnut-dns.conf
+u walnut-dns - "Walnut DNS server" /var/lib/walnut-dns

@@ -62,6 +62,18 @@ impl<'c> ZonePersistence<'c> {
         Ok(zone)
     }
 
+    /// List every zone in the database, without populating their records.
+    #[tracing::instrument(skip_all, level = "trace")]
+    pub fn summaries(&self) -> rusqlite::Result<Vec<Zone>> {
+        let mut stmt = self
+            .connection
+            .prepare(&Self::TABLE.select("ORDER BY lower(name), id"))?;
+        let zones = stmt
+            .query_map(named_params! {}, Zone::from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(zones)
+    }
+
     /// Find zones based on zone name
     #[tracing::instrument(skip_all, fields(zone=%name), level = "debug")]
     pub fn find(&self, name: &Name) -> rusqlite::Result<Option<Vec<Zone>>> {

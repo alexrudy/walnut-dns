@@ -1,0 +1,66 @@
+# /etc/systemd/system/walnut-dns.service
+#
+# See README.md in this directory for installation.
+
+[Unit]
+Description=Walnut DNS server
+Documentation=https://github.com/alexrudy/walnut-dns
+Requires=walnut-dns.socket
+Wants=network-online.target nss-lookup.target
+After=walnut-dns.socket walnut-dns-dot.socket walnut-dns-doh.socket network-online.target
+Before=nss-lookup.target
+
+[Service]
+Type=exec
+User=walnut-dns
+Group=walnut-dns
+ExecStart=/usr/local/bin/walnut-server --cfg /etc/walnut-dns/server.toml
+Environment=RUST_LOG=warn,walnut_dns=info,walnut_server=info
+
+# Reads the DoT certificate and key again. Other settings need a restart.
+ExecReload=/bin/kill -HUP $MAINPID
+
+# walnut-server shuts down gracefully on SIGINT, not on systemd's default SIGTERM.
+KillSignal=SIGINT
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+
+# /var/lib/walnut-dns holds the zones and /var/cache/walnut-dns the recursive cache.
+# SQLite writes journal files beside each database, so both directories are writable.
+StateDirectory=walnut-dns
+StateDirectoryMode=0750
+CacheDirectory=walnut-dns
+CacheDirectoryMode=0750
+UMask=0027
+
+# systemd binds port 53 (see walnut-dns.socket), so no privileges are needed.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+
+# Sandboxing
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
+Also=walnut-dns.socket

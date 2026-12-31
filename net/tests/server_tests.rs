@@ -36,9 +36,13 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 #[cfg(feature = "tls")]
 use walnut_dns::client::DnsRequestMiddleware;
-use walnut_dns::client::nameserver::{ConnectionConfig, NameserverConfig};
 #[cfg(feature = "tls")]
-use walnut_dns::client::nameserver::{NameServerConnection, Nameserver};
+use walnut_dns::client::channel::{ChannelManager, ChannelSettings};
+#[cfg(feature = "tls")]
+use walnut_dns::client::endpoint::{Endpoint, TlsAuth};
+#[cfg(feature = "tls")]
+use walnut_dns::client::nameserver::Nameserver;
+use walnut_dns::client::nameserver::{NameserverConfig, TransportConfig};
 use walnut_dns::client::{Client, ClientConfiguration};
 use walnut_dns::messages::server::Decoded;
 use walnut_dns::server::stream::DnsOverStream;
@@ -203,8 +207,8 @@ async fn test_server_no_response_on_response() {
     let catalog = new_catalog().await;
 
     let svc = tower::ServiceBuilder::new()
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -311,6 +315,76 @@ async fn test_server_survives_malformed_tcp_message() {
 
 fn query_id(encoded: &[u8]) -> u16 {
     u16::from_be_bytes([encoded[0], encoded[1]])
+}
+
+/// Every opcode other than Query must be answered NOTIMP (not treated as a lookup), with the
+/// request's ID, opcode, RD and CD echoed back.
+#[tokio::test]
+async fn test_server_unsupported_opcodes_notimp() {
+    subscribe();
+
+    for op_code in [OpCode::Update, OpCode::Notify, OpCode::Status] {
+        let catalog = new_catalog().await;
+        let svc = tower::ServiceBuilder::new()
+            .layer(MessageMetadataLayer::new())
+            .layer(ValidateRequestLayer::new())
+            .layer(ValidateLookupLayer::new())
+            .service(CatalogService::new(catalog));
+
+        let mut message = Message::query();
+        message.metadata.id = 0x1234;
+        message.metadata.op_code = op_code;
+        message.metadata.recursion_desired = true;
+        message.metadata.checking_disabled = true;
+        message.add_query(Query::query(
+            Name::from_str("www.example.com.").unwrap(),
+            RecordType::A,
+        ));
+
+        let response = svc.oneshot(message).await.expect("must produce a response");
+
+        assert_eq!(
+            response.metadata.response_code,
+            ResponseCode::NotImp,
+            "{op_code}"
+        );
+        assert_eq!(response.metadata.op_code, op_code);
+        assert_eq!(response.metadata.id, 0x1234);
+        assert_eq!(response.metadata.message_type, MessageType::Response);
+        assert!(response.metadata.recursion_desired);
+        assert!(response.metadata.checking_disabled);
+        assert!(!response.metadata.recursion_available);
+        assert!(response.answers.is_empty());
+        assert_eq!(response.queries.len(), 1, "question must be echoed");
+    }
+}
+
+/// Plain queries still work through the full stack, and get RD echoed.
+#[tokio::test]
+async fn test_server_query_echoes_request_flags() {
+    subscribe();
+
+    let catalog = new_catalog().await;
+    let svc = tower::ServiceBuilder::new()
+        .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
+        .layer(ValidateLookupLayer::new())
+        .service(CatalogService::new(catalog));
+
+    for rd in [true, false] {
+        let mut message = Message::query();
+        message.metadata.id = 7;
+        message.metadata.recursion_desired = rd;
+        message.add_query(Query::query(
+            Name::from_str("www.example.com.").unwrap(),
+            RecordType::A,
+        ));
+
+        let response = svc.clone().oneshot(message).await.unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.metadata.recursion_desired, rd);
+        assert!(!response.answers.is_empty());
+    }
 }
 
 #[allow(unused)]
@@ -421,8 +495,7 @@ async fn test_server_www_https() {
 }
 
 async fn lazy_udp_client(addr: SocketAddr) -> Client {
-    let mut conn_config = ConnectionConfig::udp();
-    conn_config.port = addr.port();
+    let conn_config = TransportConfig::udp().with_port(addr.port());
     let ns = NameserverConfig::single(addr.ip(), conn_config);
     let cfg = ClientConfiguration::from(ns);
 
@@ -430,8 +503,7 @@ async fn lazy_udp_client(addr: SocketAddr) -> Client {
 }
 
 async fn lazy_tcp_client(addr: SocketAddr) -> Client {
-    let mut conn_config = ConnectionConfig::tcp();
-    conn_config.port = addr.port();
+    let conn_config = TransportConfig::tcp().with_port(addr.port());
     let ns = NameserverConfig::single(addr.ip(), conn_config);
     let cfg = ClientConfiguration::from(ns);
 
@@ -459,20 +531,17 @@ async fn lazy_tls_client(
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
-    let conn = NameServerConnection::build_tls(
-        ipaddr,
-        Default::default(),
-        Arc::new(config),
-        dns_name.into(),
-        None,
-    );
+    let channels = ChannelManager::new(ChannelSettings::default().with_tls(Arc::new(config)));
+    let conn = channels
+        .connect(&Endpoint::tls(ipaddr, TlsAuth::Verify(dns_name.into())))
+        .unwrap();
 
     let mut ns = Nameserver::empty(ipaddr.ip());
-    ns.push_connection(conn);
+    ns.push_channel(conn);
 
-    let svc = SharedService::new(DnsRequestMiddleware::new(ns));
+    let svc = SharedService::new(DnsRequestMiddleware::<_, Message>::new(ns));
 
-    Client::from_service(svc, 2048)
+    Client::from_service(svc)
 }
 
 #[cfg(all(feature = "h2", feature = "tls"))]
@@ -491,21 +560,21 @@ async fn lazy_https_client(
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
-    let conn = NameServerConnection::build_https(
-        ipaddr,
-        Default::default(),
-        Arc::new(config),
-        dns_name.into(),
-        "/dns-query".into(),
-        None,
-    );
+    let channels = ChannelManager::new(ChannelSettings::default().with_tls(Arc::new(config)));
+    let conn = channels
+        .connect(&Endpoint::https(
+            ipaddr,
+            TlsAuth::Verify(dns_name.into()),
+            "/dns-query",
+        ))
+        .unwrap();
 
     let mut ns = Nameserver::empty(ipaddr.ip());
-    ns.push_connection(conn);
+    ns.push_channel(conn);
 
-    let svc = SharedService::new(DnsRequestMiddleware::new(ns));
+    let svc = SharedService::new(DnsRequestMiddleware::<_, Message>::new(ns));
 
-    Client::from_service(svc, 2048)
+    Client::from_service(svc)
 }
 
 async fn client_thread_www(future: impl Future<Output = Client>) {
@@ -557,8 +626,8 @@ async fn server_thread_udp(udp_socket: UdpSocket, shutdown: oneshot::Receiver<()
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -579,8 +648,8 @@ async fn server_thread_tcp(tcp_listener: TcpListener, shutdown: oneshot::Receive
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -604,8 +673,8 @@ async fn server_thread_tls(
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -641,8 +710,8 @@ async fn server_thread_https(
     let catalog = new_catalog().await;
     let catalog_svc = tower::ServiceBuilder::new()
         .map_request(|incoming: Decoded<Message>| incoming.into_inner())
-        .layer(ValidateRequestLayer::new())
         .layer(MessageMetadataLayer::new())
+        .layer(ValidateRequestLayer::new())
         .layer(ValidateLookupLayer::new())
         .service(CatalogService::new(catalog));
 
@@ -662,7 +731,7 @@ async fn server_thread_https(
         .with_shared_service(
             tower::ServiceBuilder::new()
                 .layer(tower_http::trace::TraceLayer::new_for_http())
-                .layer(DnsOverHttpLayer::new(http::Version::HTTP_2))
+                .layer(DnsOverHttpLayer::new())
                 .service(catalog_svc),
         )
         .with_graceful_shutdown(async move {

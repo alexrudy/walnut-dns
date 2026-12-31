@@ -159,13 +159,19 @@ impl RecordSet {
     ///
     /// A new record set with the specified name
     pub fn with_name(&self, name: Name) -> Self {
+        // The records carry their own owner names, which must follow the set.
+        let mut records = self.records.clone();
+        for record in &mut records {
+            record.name_labels = name.clone();
+        }
+
         RecordSet {
-            name: name.clone(),
+            name,
             record_type: self.record_type,
             dns_class: self.dns_class,
             ttl: self.ttl,
             serial: self.serial,
-            records: self.records.clone(),
+            records,
             rrsigs: Default::default(),
         }
     }

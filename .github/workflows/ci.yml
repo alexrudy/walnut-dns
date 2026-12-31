@@ -10,13 +10,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  versions:
+    name: Determine toolchain versions
+    runs-on: ubuntu-latest
+    outputs:
+      stable: ${{ steps.stable.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read pinned stable version
+        id: stable
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    needs: versions
+    # Only the pinned toolchain gates; beta and nightly are early warnings.
+    continue-on-error: ${{ contains(fromJSON('["beta", "nightly"]'), matrix.rust) }}
+    env:
+      # Otherwise rust-toolchain.toml overrides the matrix.
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     strategy:
       matrix:
         rust:
-          - stable
+          - "${{ needs.versions.outputs.stable }}"
           - beta
           - nightly
         features:
@@ -48,10 +68,12 @@ jobs:
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.versions.outputs.stable }}
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -59,20 +81,39 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.versions.outputs.stable }}
           components: clippy
+      # `--all-features` enables walnut-api's `admin`, which embeds this build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build admin interface
+        run: npm --prefix admin ci && npm --prefix admin run build
+
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   docs:
     name: Documentation
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.versions.outputs.stable }}
+
+      # `--all-features` enables walnut-api's `admin`, which embeds this build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build admin interface
+        run: npm --prefix admin ci && npm --prefix admin run build
 
       - name: Check documentation
         run: cargo doc --no-deps --all-features
@@ -83,9 +124,12 @@ jobs:
   security:
     name: Security Audit
     runs-on: ubuntu-latest
+    needs: versions
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.versions.outputs.stable }}
 
       - name: Run cargo deny
         uses: EmbarkStudios/cargo-deny-action@v2
@@ -95,11 +139,86 @@ jobs:
   msrv:
     name: Minimum Supported Rust Version
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.95"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95"
 
+      # `--all-features` enables walnut-api's `admin`, which embeds this build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build admin interface
+        run: npm --prefix admin ci && npm --prefix admin run build
+
       - name: Check MSRV
         run: cargo check --all-features
+
+  artifact:
+    name: Build binary
+    runs-on: ubuntu-latest
+    needs: versions
+    strategy:
+      matrix:
+        include:
+          - binary: walnut-server
+            build: -p walnut-dns --features cli
+          - binary: walnut
+            build: -p walnut-dns --features cli
+          - binary: walnut-api
+            build: -p walnut-api --features admin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.versions.outputs.stable }}
+      - uses: Swatinem/rust-cache@v2
+      # walnut-api embeds this build.
+      - uses: actions/setup-node@v4
+        if: ${{ matrix.binary == 'walnut-api' }}
+        with:
+          node-version: 26
+      - name: Build admin interface
+        if: ${{ matrix.binary == 'walnut-api' }}
+        run: npm --prefix admin ci && npm --prefix admin run build
+      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu ${{ matrix.build }} --bin ${{ matrix.binary }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.binary }}-x86_64-unknown-linux-gnu
+          path: target/x86_64-unknown-linux-gnu/release/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    needs: [test, artifact]
+    # Lets the job ask GitHub for an OIDC token, which it trades with Bastion.
+    permissions:
+      id-token: write
+    strategy:
+      matrix:
+        binary:
+          - walnut-server
+          - walnut
+          - walnut-api
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.binary }}-x86_64-unknown-linux-gnu
+          path: dist
+      # Artifacts don't keep the executable bit.
+      - run: chmod +x dist/${{ matrix.binary }}
+      - uses: alexrudy/bintainer-publisher@main
+        with:
+          bintainer-url: https://bin.alexrudy.net
+          bastion-url: https://bastion.alexrudy.net
+          client-id: prd.bintainer
+          platform: x86_64-unknown-linux-gnu
+          package: walnut-dns
+          binaries: |
+            dist/${{ matrix.binary }}

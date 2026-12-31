@@ -19,7 +19,6 @@ use walnut_dns::Lookup as _;
 #[cfg(feature = "__dnssec")]
 use walnut_dns::SqliteStore;
 use walnut_dns::ZoneInfo as _;
-use walnut_dns::authority::LookupOptions;
 #[cfg(feature = "__dnssec")]
 use walnut_dns::authority::Records as _;
 use walnut_dns::authority::Search as _;
@@ -27,6 +26,7 @@ use walnut_dns::authority::Search as _;
 use walnut_dns::authority::Update as _;
 #[cfg(feature = "__dnssec")]
 use walnut_dns::authority::{DnsSecZone, NxProofKind};
+use walnut_dns::authority::{LookupControlFlow, LookupOptions};
 #[cfg(feature = "__dnssec")]
 use walnut_dns::catalog::CatalogStore;
 #[cfg(feature = "__dnssec")]
@@ -694,12 +694,10 @@ async fn test_update() {
         assert_eq!(www_rrset, original_vec);
 
         // assert new record doesn't exist
-        assert!(
+        assert_nxdomain(
             authority
                 .lookup(&new_name.clone(), RecordType::ANY, LookupOptions::default())
-                .await
-                .unwrap()
-                .is_empty()
+                .await,
         );
     }
 
@@ -779,11 +777,10 @@ async fn test_update() {
     {
         let lookup = authority
             .lookup(&new_name, RecordType::ANY, LookupOptions::default())
-            .await
-            .unwrap();
+            .await;
 
         println!("after delete of specific record: {lookup:?}");
-        assert!(lookup.is_empty());
+        assert_nxdomain(lookup);
     }
 
     // remove one from www
@@ -877,15 +874,31 @@ async fn test_update() {
             .expect("update failed",)
     );
 
-    assert!(
+    assert_nxdomain(
         authority
             .lookup(&www_name, RecordType::ANY, LookupOptions::default())
-            .await
-            .unwrap()
-            .is_empty()
+            .await,
     );
 
     assert_eq!(serial + 6, authority.serial());
+}
+
+/// A lookup of a type which no longer exists at a name which still does is NODATA.
+#[track_caller]
+fn assert_nodata<T: std::fmt::Debug>(result: LookupControlFlow<T>) {
+    match result.into_result() {
+        Some(Err(e)) if e.is_name_exists() => {}
+        other => panic!("expected NODATA (name exists), got {other:?}"),
+    }
+}
+
+/// An ANY lookup of a name with no records is NXDOMAIN, not an empty success.
+#[track_caller]
+fn assert_nxdomain<T: std::fmt::Debug>(result: LookupControlFlow<T>) {
+    match result.into_result() {
+        Some(Err(e)) if e.is_nx_domain() => {}
+        other => panic!("expected NXDOMAIN, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -1029,11 +1042,11 @@ async fn test_journal() {
     assert!(new_rrset.iter().all(|r| *r == new_record));
     let lower_delete_name = delete_name;
 
-    let delete_rrset = authority
-        .lookup(&lower_delete_name, RecordType::A, LookupOptions::default())
-        .await
-        .unwrap();
-    assert!(delete_rrset.is_empty());
+    assert_nodata(
+        authority
+            .lookup(&lower_delete_name, RecordType::A, LookupOptions::default())
+            .await,
+    );
 
     let mut recovered_authority = catalog
         .find(authority.origin())
@@ -1057,11 +1070,11 @@ async fn test_journal() {
         .collect();
     assert!(new_rrset.iter().all(|r| *r == new_record));
 
-    let delete_rrset = authority
-        .lookup(&lower_delete_name, RecordType::A, LookupOptions::default())
-        .await
-        .unwrap();
-    assert!(delete_rrset.is_empty());
+    assert_nodata(
+        authority
+            .lookup(&lower_delete_name, RecordType::A, LookupOptions::default())
+            .await,
+    );
 }
 
 #[tokio::test]
