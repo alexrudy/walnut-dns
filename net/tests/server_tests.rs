@@ -29,8 +29,9 @@ use rustls::{
     server::ResolvesServerCert,
     sign::{CertifiedKey, SingleCertAndKey},
 };
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 #[cfg(feature = "tls")]
@@ -223,6 +224,97 @@ async fn test_server_no_response_on_response() {
         matches!(result, Err(HickoryError::ResponseAsRequest)),
         "server must not produce a response for a response message, got: {result:?}"
     );
+}
+
+/// A query for www.example.com. A records, used as a known-good request in tests.
+fn www_query() -> Message {
+    let mut message = Message::query();
+    message.metadata.op_code = OpCode::Query;
+    message.metadata.message_type = MessageType::Query;
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(
+        Name::from_str("www.example.com.").unwrap(),
+        RecordType::A,
+    ));
+    message
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_server_survives_malformed_udp_packet() {
+    subscribe();
+
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let udp_socket = UdpSocket::bind(&addr).await.unwrap();
+    let ipaddr = udp_socket.local_addr().unwrap();
+    let (tx, shutdown) = oneshot::channel();
+    let server = tokio::spawn(server_thread_udp(udp_socket, shutdown));
+
+    // Too short to hold a DNS header, so the server can't even read the message id.
+    let junk = UdpSocket::bind(&addr).await.unwrap();
+    junk.send_to(b"junk", ipaddr).await.unwrap();
+
+    let client = tokio::spawn(client_thread_www(lazy_udp_client(ipaddr)));
+    let client_result = tokio::time::timeout(Duration::from_secs(10), client)
+        .await
+        .expect("server stopped answering after a malformed packet");
+    assert!(client_result.is_ok(), "client failed: {client_result:?}");
+
+    tx.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_server_survives_malformed_tcp_message() {
+    subscribe();
+
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let tcp_listener = TcpListener::bind(&addr).await.unwrap();
+    let ipaddr = tcp_listener.local_addr().unwrap();
+    let (tx, shutdown) = oneshot::channel();
+    let server = tokio::spawn(server_thread_tcp(tcp_listener, shutdown));
+
+    // A length-delimited message whose 4-byte body is too short to hold a header. The stream
+    // framing can't recover from a decode error, so the server closes this connection without
+    // answering, but it must not hang or answer with garbage.
+    let mut stream = TcpStream::connect(ipaddr).await.unwrap();
+    stream.write_all(&[0, 4]).await.unwrap();
+    stream.write_all(b"junk").await.unwrap();
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut received))
+        .await
+        .expect("server neither answered nor closed the connection")
+        .unwrap();
+    assert!(received.is_empty(), "unexpected reply: {received:?}");
+
+    // The server keeps answering on a new connection.
+    let query = www_query().to_vec().unwrap();
+    let mut stream = TcpStream::connect(ipaddr).await.unwrap();
+    stream
+        .write_all(&(query.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&query).await.unwrap();
+
+    let mut length = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut length))
+        .await
+        .expect("server stopped answering after a malformed message")
+        .unwrap();
+    let mut body = vec![0u8; u16::from_be_bytes(length) as usize];
+    stream.read_exact(&mut body).await.unwrap();
+
+    let response = Message::from_vec(&body).unwrap();
+    assert_eq!(response.metadata.id, query_id(&query));
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(!response.answers.is_empty());
+
+    tx.send(()).unwrap();
+    server.await.unwrap();
+}
+
+fn query_id(encoded: &[u8]) -> u16 {
+    u16::from_be_bytes([encoded[0], encoded[1]])
 }
 
 /// Every opcode other than Query must be answered NOTIMP (not treated as a lookup), with the

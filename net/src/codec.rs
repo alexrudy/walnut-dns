@@ -353,7 +353,8 @@ where
             Ok(None) => Ok(None),
             Err(CodecError::DropMessage(error, length)) => {
                 // Try to just parse the header, if that fails, just drop the message.
-                let mut decoder = BinDecoder::new(src);
+                // Only read within this message: over TCP, `src` may already hold the next one.
+                let mut decoder = BinDecoder::new(&src[..length]);
                 match Header::read(&mut decoder) {
                     Ok(header) => {
                         debug!(%error, "failed to parse message, sending error");
@@ -362,6 +363,8 @@ where
                     }
                     Err(_) => {
                         debug!(%error, "failed to parse header");
+                        // Consume the bad message, otherwise the next decode reads the same bytes again.
+                        src.advance(length);
                         Err(CodecError::DropMessage(error, length))
                     }
                 }
@@ -379,6 +382,52 @@ where
 
     fn encode(&mut self, item: Req, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
         self.codec.encode(item, dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use bytes::BytesMut;
+    use tokio_util::codec::Decoder;
+    use walnut_proto::op::{Message, Query};
+    use walnut_proto::rr::{Name, RecordType};
+
+    use super::*;
+
+    #[test]
+    fn recovery_consumes_malformed_message_before_the_next_one() {
+        let mut query = Message::query();
+        query.add_query(Query::query(
+            Name::from_str("www.example.com.").unwrap(),
+            RecordType::A,
+        ));
+        let id = query.metadata.id;
+        let encoded = query.to_vec().unwrap();
+
+        // A length-delimited body too short to hold a header, followed by a valid query.
+        let mut buffer = BytesMut::new();
+        buffer.extend_from_slice(&[0, 4]);
+        buffer.extend_from_slice(b"junk");
+        buffer.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+        buffer.extend_from_slice(&encoded);
+
+        let mut codec: DnsCodecRecovery<Message, Message> =
+            DnsCodec::new(true, None).with_recovery();
+
+        assert!(matches!(
+            codec.decode(&mut buffer),
+            Err(CodecError::DropMessage(..))
+        ));
+
+        // The header must come from the junk message alone, so the next decode sees the query
+        // rather than a FormErr built from the junk and the query's bytes.
+        match codec.decode(&mut buffer) {
+            Ok(Some(MessageDecoded::Message(message))) => assert_eq!(message.metadata.id, id),
+            other => panic!("expected the query after the malformed message, got {other:?}"),
+        }
+        assert!(buffer.is_empty());
     }
 }
 
