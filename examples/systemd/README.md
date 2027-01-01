@@ -25,6 +25,10 @@ sudo install -m 644 examples/systemd/walnut-dns.socket examples/systemd/walnut-d
 sudo install -d -o walnut-dns -g walnut-dns -m 750 /var/lib/walnut-dns
 ```
 
+A key which the server doesn't know is ignored with a warning, except in `[limits]` and
+`[recursion]`, where it is an error. `walnut-server config check FILE` lists such keys
+without starting the server, and with `--strict` fails if there are any.
+
 ## Load a zone
 
 Run `walnut zone` as the `walnut-dns` user, so that the server can write to the

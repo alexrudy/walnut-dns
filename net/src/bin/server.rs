@@ -15,7 +15,8 @@ use std::{
 };
 
 use chateau::{server::Server, services::SharedService};
-use clap::arg;
+use clap::{FromArgMatches as _, Subcommand as _, arg};
+use service_config::{ConfigCommand, Loaded};
 use tower::Layer as _;
 use tracing_subscriber::EnvFilter;
 use walnut_dns::{
@@ -78,8 +79,19 @@ fn main() -> ExitCode {
                 .value_parser(clap::value_parser!(PathBuf))
                 .default_value("walnut-server.toml"),
         )
+        .subcommand(ConfigCommand::augment_subcommands(
+            clap::Command::new("config").about("Inspect the configuration"),
+        ))
         .get_matches();
     let path = args.get_one::<PathBuf>("cfg").expect("cfg has a default");
+
+    if let Some(("config", args)) = args.subcommand() {
+        let command = ConfigCommand::from_arg_matches(args).unwrap_or_else(|error| error.exit());
+        return command.run(path, Config::load).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        });
+    }
 
     // Before the runtime starts: this changes the environment, which is only safe
     // while there is a single thread.
@@ -101,7 +113,8 @@ async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let inherited =
         inherited.map_err(|error| format!("could not use the sockets from systemd: {error}"))?;
-    let config = Config::load(path)?;
+    let Loaded { config, unknown } = Config::load(path)?;
+    unknown.warn();
 
     if let Some(address) = config.metrics_address {
         install_metrics(address)

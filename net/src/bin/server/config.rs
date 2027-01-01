@@ -9,13 +9,14 @@ use std::{
 
 use ipnet::IpNet;
 use serde::Deserialize;
+use service_config::Loaded;
 use walnut_dns::{authority::AnyPolicy, server::recursion::RecursionConfig};
 
-/// Everything the server can be told. Unknown keys are errors, so a typo is not ignored.
+/// Everything the server can be told. Unknown keys are ignored with a warning, except in
+/// the tables which limit what clients may do.
 ///
 /// Relative paths are relative to the directory holding the configuration file.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     /// The SQLite database holding the zones.
     pub(crate) database: PathBuf,
@@ -54,6 +55,8 @@ pub(crate) struct Config {
 }
 
 /// The `[limits]` table. Each limit is off unless set, but for `pipelined_queries`.
+///
+/// Unknown keys are errors, because a misspelled limit would not be applied.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct LimitsSection {
@@ -83,7 +86,6 @@ pub(crate) struct LimitsSection {
 
 /// The `[doh]` table.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct DohSection {
     /// The address and port, [`default_doh_listen`] if not set.
     /// Not used when systemd passes in sockets.
@@ -102,7 +104,6 @@ pub(crate) struct DohSection {
 
 /// The `[dot]` table.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct DotSection {
     /// The address and port, [`default_dot_listen`] if not set.
     /// Not used when systemd passes in sockets.
@@ -117,7 +118,6 @@ pub(crate) struct DotSection {
 
 /// The `[dnssec]` table.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct DnssecSection {
     /// The master key which encrypts the signing keys in the database.
     #[cfg_attr(
@@ -141,6 +141,8 @@ fn default_interval() -> Duration {
 }
 
 /// The `[recursion]` table. What is left out takes the [`RecursionConfig`] default.
+///
+/// Unknown keys are errors, because this says who may recurse.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecursionSection {
@@ -197,7 +199,7 @@ fn default_doh_path() -> String {
 
 impl Config {
     /// Read the configuration file at `path`.
-    pub(crate) fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn load(path: &Path) -> Result<Loaded<Self>, Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("could not read configuration {}: {error}", path.display()))?;
         let directory = path.parent().unwrap_or(Path::new(""));
@@ -205,10 +207,11 @@ impl Config {
             .map_err(|error| format!("invalid configuration {}: {error}", path.display()).into())
     }
 
-    fn parse(text: &str, directory: &Path) -> Result<Self, toml_edit::de::Error> {
-        let mut config: Self = toml_edit::de::from_str(text)?;
+    fn parse(text: &str, directory: &Path) -> Result<Loaded<Self>, Box<dyn std::error::Error>> {
+        let mut loaded: Loaded<Self> = service_config::from_toml(text)?;
+        let config = &mut loaded.config;
         if config.idle_timeout.is_zero() {
-            return Err(serde::de::Error::custom("idle_timeout must not be zero"));
+            return Err("idle_timeout must not be zero".into());
         }
         // Joining leaves an absolute path as it is.
         config.database = directory.join(&config.database);
@@ -220,10 +223,10 @@ impl Config {
             .as_ref()
             .is_some_and(|doh| !doh.path.starts_with('/'))
         {
-            return Err(serde::de::Error::custom("the doh path must start with `/`"));
+            return Err("the doh path must start with `/`".into());
         }
         if config.limits.burst.is_some() && config.limits.queries_per_second.is_none() {
-            return Err(serde::de::Error::custom("burst needs queries_per_second"));
+            return Err("burst needs queries_per_second".into());
         }
         if let Some(dot) = config.dot.as_mut() {
             dot.certificate = directory.join(&dot.certificate);
@@ -232,7 +235,7 @@ impl Config {
         if let Some(dnssec) = config.dnssec.as_mut() {
             dnssec.master_key_file = directory.join(&dnssec.master_key_file);
         }
-        Ok(config)
+        Ok(loaded)
     }
 }
 
@@ -240,8 +243,8 @@ impl Config {
 mod tests {
     use super::*;
 
-    fn parse(text: &str) -> Result<Config, toml_edit::de::Error> {
-        Config::parse(text, Path::new("/etc/walnut"))
+    fn parse(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
+        Config::parse(text, Path::new("/etc/walnut")).map(|loaded| loaded.config)
     }
 
     #[test]
@@ -321,9 +324,31 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_rejected() {
-        assert!(parse("database = \"a\"\nport = 53").is_err());
+    fn unknown_keys_are_reported() {
+        let text = r#"
+            database = "a"
+            port = 53
+            [dot]
+            certificate = "c"
+            key = "k"
+            new = 1
+            [doh]
+            new = 1
+            [dnssec]
+            master_key_file = "m"
+            new = 1
+        "#;
+        let unknown = Config::parse(text, Path::new("")).unwrap().unknown;
+        assert_eq!(
+            unknown.iter().collect::<Vec<_>>(),
+            ["dnssec.new", "doh.new", "dot.new", "port"]
+        );
+    }
+
+    #[test]
+    fn unknown_keys_which_may_limit_clients_are_rejected() {
         assert!(parse("database = \"a\"\n[recursion]\nalow = []").is_err());
+        assert!(parse("database = \"a\"\n[limits]\nconnection = 5").is_err());
     }
 
     #[test]
@@ -356,9 +381,14 @@ mod tests {
     #[test]
     fn examples_parse() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/server");
-        for name in ["authoritative", "recursive", "recursion-denied"] {
-            Config::load(&directory.join(format!("{name}.toml"))).unwrap();
+        for name in [
+            "authoritative",
+            "recursive",
+            "recursion-denied",
+            "../systemd/server",
+        ] {
+            let loaded = Config::load(&directory.join(format!("{name}.toml"))).unwrap();
+            assert!(loaded.unknown.is_empty(), "{name}: {:?}", loaded.unknown);
         }
-        Config::load(&directory.join("../systemd/server.toml")).unwrap();
     }
 }

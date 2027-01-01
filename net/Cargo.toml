@@ -36,6 +36,7 @@ ring = { workspace = true, optional = true, features = ["std"] }
 rusqlite = { workspace = true, features = ["blob", "uuid", "trace"] }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
+service-config = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio-util = { workspace = true, features = ["codec", "net"] }
 toml_edit = { workspace = true, features = ["serde"], optional = true }
@@ -135,6 +136,7 @@ cli = [
     "hyper/server",
     "dep:hyper-util",
     "tokio/sync",
+    "dep:service-config",
     "dep:toml_edit",
     "dep:tracing-subscriber",
     "tokio/signal",
