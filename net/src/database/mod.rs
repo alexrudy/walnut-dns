@@ -6,7 +6,7 @@ use std::{
 };
 
 use camino::Utf8PathBuf;
-use monarch_db::{MonarchDB, StaticMonarchConfiguration};
+use monarch_db::{Backup, MonarchDB, StaticMonarchConfiguration};
 use parking_lot::Mutex;
 use serde::Deserialize;
 
@@ -45,6 +45,17 @@ pub type Error = rusqlite::Error;
 
 pub type Result<T, E = Error> = ::std::result::Result<T, E>;
 
+/// Why a database could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    /// The database could not be reached or read.
+    #[error(transparent)]
+    Database(#[from] Error),
+    /// The database could not be backed up or migrated, or is from a newer build.
+    #[error(transparent)]
+    Migration(#[from] monarch_db::Error),
+}
+
 #[cfg(feature = "pool")]
 mod pool;
 
@@ -58,7 +69,7 @@ pub use self::record::RecordPersistence;
 pub use self::zone::ZonePersistence;
 pub use walnut_proto::serialize::sqlite::FromRow;
 
-pub(crate) const MONARCH: StaticMonarchConfiguration<3> = StaticMonarchConfiguration {
+const MONARCH: StaticMonarchConfiguration<3> = StaticMonarchConfiguration {
     name: "walnut",
     enable_foreign_keys: true,
     migrations: [
@@ -67,6 +78,15 @@ pub(crate) const MONARCH: StaticMonarchConfiguration<3> = StaticMonarchConfigura
         include_str!("../migrations/03.dnssec.sql"),
     ],
 };
+
+/// The migrations for the database, which is backed up before any of them run.
+///
+/// An older build refuses a database with migrations it doesn't know, unless
+/// every one of them begins with `-- monarch: compatible`. Mark a new migration
+/// that way only if older builds can still read and write the database after it.
+pub(crate) fn monarch() -> MonarchDB {
+    MonarchDB::from(MONARCH).with_backup(Backup::beside_database().keep(3))
+}
 
 /// Provides access to a (possibly) pooled connection
 #[derive(Debug, Clone)]
@@ -253,8 +273,8 @@ impl SqliteStore {
     /// # Errors
     ///
     /// Returns an error if the database cannot be accessed or migrations fail
-    pub async fn new(manager: ConnectionManager) -> Result<Self> {
-        let db = MonarchDB::from(MONARCH);
+    pub async fn new(manager: ConnectionManager) -> Result<Self, OpenError> {
+        let db = monarch();
         {
             let mut connection = manager.get().await?;
             db.migrations(&mut connection).prepare()?;
@@ -279,11 +299,13 @@ impl SqliteStore {
     /// # Errors
     ///
     /// Returns an error if the database cannot be created or accessed
-    pub async fn new_from_config(config: &SqliteConfiguration) -> Result<Self> {
+    pub async fn new_from_config(config: &SqliteConfiguration) -> Result<Self, OpenError> {
         let manager = if let Some(path) = &config.path {
             #[cfg(not(feature = "pool"))]
             {
-                rusqlite::Connection::open(path)?.into()
+                rusqlite::Connection::open(path)
+                    .map_err(Error::from)?
+                    .into()
             }
             #[cfg(feature = "pool")]
             {
@@ -291,11 +313,14 @@ impl SqliteStore {
                     path,
                     std::time::Duration::from_millis(config.busy_timeout.unwrap_or(0)),
                 )
-                .await?
+                .await
+                .map_err(Error::from)?
                 .into()
             }
         } else {
-            rusqlite::Connection::open_in_memory()?.into()
+            rusqlite::Connection::open_in_memory()
+                .map_err(Error::from)?
+                .into()
         };
 
         Self::new(manager).await
@@ -314,8 +339,8 @@ impl SqliteStore {
     /// # Errors
     ///
     /// Returns an error if the in-memory database cannot be created
-    pub async fn new_in_memory() -> Result<Self> {
-        let connection = rusqlite::Connection::open_in_memory()?;
+    pub async fn new_in_memory() -> Result<Self, OpenError> {
+        let connection = rusqlite::Connection::open_in_memory().map_err(Error::from)?;
         Self::new(connection.into()).await
     }
 

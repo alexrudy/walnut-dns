@@ -5,13 +5,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jiff::Timestamp;
-use monarch_db::MonarchDB;
 use rusqlite::{OptionalExtension, named_params};
 use walnut_proto::rr::{Name, SqlName};
 
 use crate::cache::BoxError;
 use crate::database::cache::SQLiteCacheError;
-use crate::database::{ConnectionManager, MONARCH, Result};
+use crate::database::{ConnectionManager, OpenError, Result, monarch};
 use crate::lookup::CacheTimestamp;
 use crate::recursor::delegation::{
     Delegation, DelegationCache, DelegationConfig, NsEntry, RootHints, ancestors,
@@ -29,8 +28,11 @@ pub struct SQLiteDelegationCache {
 
 impl SQLiteDelegationCache {
     /// Open the cache, running migrations.
-    pub async fn new(manager: ConnectionManager, config: DelegationConfig) -> Result<Self> {
-        let db = MonarchDB::from(MONARCH);
+    pub async fn new(
+        manager: ConnectionManager,
+        config: DelegationConfig,
+    ) -> Result<Self, OpenError> {
+        let db = monarch();
         {
             let mut connection = manager.get().await?;
             db.migrations(&mut connection).prepare()?;

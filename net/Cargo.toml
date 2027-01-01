@@ -33,7 +33,7 @@ parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 pin-project.workspace = true
 rand.workspace = true
 ring = { workspace = true, optional = true, features = ["std"] }
-rusqlite = { workspace = true, features = ["blob", "uuid", "trace"] }
+rusqlite = { workspace = true, features = ["blob", "uuid", "trace", "fallible_uint"] }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true

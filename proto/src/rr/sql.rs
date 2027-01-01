@@ -1,6 +1,6 @@
 use crate::{rr::Name, serialize::text::ParseError};
 use jiff::Timestamp;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Value, ValueRef};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use std::{ops::Deref, str};
 
 /// Wrapper type for Name to provide SQLite trait implementations
@@ -28,8 +28,8 @@ impl Deref for SqlName {
 }
 
 impl ToSql for SqlName {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'static>> {
-        Ok(ToSqlOutput::Owned(Value::Text(self.0.to_utf8())))
+    fn to_sql(&self, assign: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        self.0.to_utf8().into_sql(assign)
     }
 }
 
@@ -100,8 +100,8 @@ impl From<SqlTimestamp> for Timestamp {
 }
 
 impl ToSql for SqlTimestamp {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'static>> {
-        Ok(ToSqlOutput::Owned(Value::Text(self.0.to_string())))
+    fn to_sql(&self, assign: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        self.0.to_string().into_sql(assign)
     }
 }
 

@@ -7,10 +7,7 @@
 use std::{ops::Add, time::Duration};
 
 use jiff::Timestamp;
-use rusqlite::{
-    ToSql,
-    types::{FromSql, ToSqlOutput, Value},
-};
+use rusqlite::{ToSql, types::FromSql};
 use thiserror::Error;
 use walnut_proto::{
     ProtocolError,
@@ -807,8 +804,8 @@ impl FromSql for CacheTimestamp {
 }
 
 impl ToSql for CacheTimestamp {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Owned(Value::Integer(self.0.as_millisecond())))
+    fn to_sql(&self, assign: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        assign.assign_int(self.0.as_millisecond())
     }
 }
 

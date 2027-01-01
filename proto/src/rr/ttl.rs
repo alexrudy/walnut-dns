@@ -111,8 +111,8 @@ impl From<TimeToLive> for Duration {
 }
 
 impl ToSql for TimeToLive {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        self.0.to_sql()
+    fn to_sql(&self, assign: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        self.0.to_sql(assign)
     }
 }
 

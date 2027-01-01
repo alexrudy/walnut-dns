@@ -6,12 +6,10 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use walnut_proto::op::Query;
 
-use monarch_db::MonarchDB;
-
 use thiserror::Error;
 
 use crate::database::{ConnectionManager, query::QueryPersistence};
-use crate::database::{MONARCH, Result};
+use crate::database::{OpenError, Result, monarch};
 use walnut_proto::rr::TimeToLive;
 
 use crate::cache::{BoxError, CacheConfig, DnsCache};
@@ -84,8 +82,8 @@ impl SQLiteCache {
     /// # Errors
     ///
     /// Returns an error if database migrations fail or if the connection cannot be established.
-    pub async fn new(manager: ConnectionManager, config: CacheConfig) -> Result<Self> {
-        let db = MonarchDB::from(MONARCH);
+    pub async fn new(manager: ConnectionManager, config: CacheConfig) -> Result<Self, OpenError> {
+        let db = monarch();
         {
             let mut connection = manager.get().await?;
             db.migrations(&mut connection).prepare()?;

@@ -71,12 +71,9 @@ macro_rules! impl_id {
         }
 
         impl ::rusqlite::types::ToSql for $name {
-            fn to_sql(&self) -> ::rusqlite::Result<::rusqlite::types::ToSqlOutput<'_>> {
-                Ok(::rusqlite::types::ToSqlOutput::Owned(
-                    ::rusqlite::types::Value::Text(
-                        data_encoding::BASE64URL_NOPAD.encode(self.0.as_bytes()),
-                    ),
-                ))
+            fn to_sql(&self, assign: ::rusqlite::types::Assign) -> ::rusqlite::Result<()> {
+                let encoded = data_encoding::BASE64URL_NOPAD.encode(self.0.as_bytes());
+                ::rusqlite::types::ToSql::into_sql(encoded, assign)
             }
         }
 

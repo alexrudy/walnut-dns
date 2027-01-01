@@ -32,17 +32,11 @@ impl ZoneType {
 }
 
 impl ToSql for ZoneType {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, assign: rusqlite::types::Assign) -> rusqlite::Result<()> {
         match self {
-            ZoneType::Primary => Ok(rusqlite::types::ToSqlOutput::Owned(
-                rusqlite::types::Value::Integer(1),
-            )),
-            ZoneType::Secondary => Ok(rusqlite::types::ToSqlOutput::Owned(
-                rusqlite::types::Value::Integer(2),
-            )),
-            ZoneType::External => Ok(rusqlite::types::ToSqlOutput::Owned(
-                rusqlite::types::Value::Integer(3),
-            )),
+            ZoneType::Primary => assign.assign_int(1),
+            ZoneType::Secondary => assign.assign_int(2),
+            ZoneType::External => assign.assign_int(3),
         }
     }
 }
@@ -98,17 +92,11 @@ impl FromSql for ZoneStatus {
 }
 
 impl ToSql for ZoneStatus {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, assign: rusqlite::types::Assign) -> rusqlite::Result<()> {
         match self {
-            ZoneStatus::Active => Ok(rusqlite::types::ToSqlOutput::Owned(
-                rusqlite::types::Value::Integer(1),
-            )),
-            ZoneStatus::Inactive => Ok(rusqlite::types::ToSqlOutput::Owned(
-                rusqlite::types::Value::Integer(2),
-            )),
-            ZoneStatus::External => Ok(rusqlite::types::ToSqlOutput::Owned(
-                rusqlite::types::Value::Integer(0),
-            )),
+            ZoneStatus::Active => assign.assign_int(1),
+            ZoneStatus::Inactive => assign.assign_int(2),
+            ZoneStatus::External => assign.assign_int(0),
         }
     }
 }
