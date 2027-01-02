@@ -1,0 +1,36 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Major versions which are in no group get a pull request each.
+    open-pull-requests-limit: 10
+    groups:
+      # hyperdriver is built on chateau, so they have to move together.
+      hyperdriver:
+        patterns:
+          - "chateau"
+          - "hyperdriver"
+      # `monarch-db` accepts only some versions of `rusqlite`.
+      sqlite:
+        patterns:
+          - "monarch-db"
+          - "rusqlite"
+      minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "npm"
+    directory: "/admin"
+    schedule:
+      interval: "weekly"
+    groups:
+      minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
