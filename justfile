@@ -3,8 +3,8 @@
 nightly := "nightly-2025-06-20"
 msrv := "1.95"
 rust := env("RUSTUP_TOOLCHAIN", "stable")
-feature-set := "dnssec-ring,tls-ring,h2-ring,cli,pool"
-extended-features := "dnssec-ring,tls,tls-ring,h2-ring,cli,pool"
+feature-set := "dnssec-ring,tls-aws-lc,h2-aws-lc,cli,pool"
+extended-features := "dnssec-ring,tls,tls-aws-lc,h2-aws-lc,cli,pool"
 
 import 'justfile.example'
 
@@ -46,7 +46,7 @@ check-hack-each:
 
 [private]
 check-hack-powerset:
-    cargo +{{rust}} hack check {{cargo-hack-args}} --feature-powerset --skip docs,tls,tls-aws-lc,h2,h2-aws-lc
+    cargo +{{rust}} hack check {{cargo-hack-args}} --feature-powerset --skip docs,tls,tls-ring,h2,h2-ring
 
 [private]
 check-hack-tests: (check-hack-targets "tests")
