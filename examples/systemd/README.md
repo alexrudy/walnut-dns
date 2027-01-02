@@ -14,7 +14,7 @@
 From the root of the repository:
 
 ```sh
-cargo build --release --features cli,tls-ring --bin walnut-server --bin walnut
+cargo build --release --features cli,tls-aws-lc --bin walnut-server --bin walnut
 sudo install -m 755 target/release/walnut-server target/release/walnut /usr/local/bin/
 
 sudo install -D -m 644 examples/systemd/walnut-dns.sysusers /etc/sysusers.d/walnut-dns.conf
@@ -49,7 +49,7 @@ Restart the service after changing `server.toml`; a reload does not read it.
 ## DNS over TLS
 
 This needs a certificate for the name your clients will check, and a build with
-`tls-ring` or `tls-aws-lc` (included above).
+`tls-aws-lc` or `tls-ring` (included above).
 
 1. Copy the certificate and key to where the `walnut-dns` user can read them.
    `certbot-deploy-hook.sh` does this, and reloads the server if it is running:

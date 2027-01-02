@@ -58,13 +58,13 @@ pub mod tls {
     use rustls::crypto::{self, CryptoProvider};
 
     /// Instantiate a new [`CryptoProvider`] for use with rustls
-    #[cfg(all(feature = "tls-aws-lc", not(feature = "tls-ring")))]
+    #[cfg(feature = "tls-aws-lc")]
     pub fn default_provider() -> CryptoProvider {
         crypto::aws_lc_rs::default_provider()
     }
 
     /// Instantiate a new [`CryptoProvider`] for use with rustls
-    #[cfg(feature = "tls-ring")]
+    #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
     #[allow(deprecated)]
     pub fn default_provider() -> CryptoProvider {
         crypto::ring::default_provider()

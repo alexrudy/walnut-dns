@@ -91,7 +91,7 @@ features = ["client", "codec", "server", "serde"]
 [dependencies.hyperdriver]
 workspace = true
 optional = true
-features = ["server", "tls", "tls-ring", "stream"]
+features = ["server", "tls", "stream"]
 
 [dev-dependencies]
 serde_json = "1.0"
@@ -119,8 +119,8 @@ tls-ring = ["tls", "chateau/tls-ring"]
 tls-aws-lc = ["tls", "chateau/tls-aws-lc"]
 http = ["dep:http", "dep:http-body", "dep:http-body-util"]
 h2 = ["http", "dep:hyper", "dep:hyperdriver"]
-h2-ring = ["h2"]
-h2-aws-lc = ["h2"]
+h2-ring = ["h2", "hyperdriver/tls-ring"]
+h2-aws-lc = ["h2", "hyperdriver/tls-aws-lc"]
 pool = ["dep:bb8"]
 bundled = ["rusqlite/bundled"]
 cli = [
