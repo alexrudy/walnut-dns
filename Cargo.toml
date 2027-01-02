@@ -39,7 +39,7 @@ http-body-util = { version = "0.1" }
 hyper = "1"
 hyper-util = "0.1"
 governor = "0.10"
-hyperdriver = "0.12.5"
+hyperdriver = "0.14.0"
 idna = "1.1.0"
 ipnet = "2.12.1"
 listenfd = "1"
