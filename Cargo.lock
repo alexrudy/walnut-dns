@@ -275,11 +275,12 @@ dependencies = [
 
 [[package]]
 name = "chateau"
-version = "0.5.2"
+version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faff72983fcda087e111a997fa5aff6385b747082aa360059a42f389c0fd2de5"
+checksum = "efba044b44c18204a851e0ad082a4b29932675a3f187767a4b4fd032109bfd79"
 dependencies = [
  "futures",
+ "libc",
  "parking_lot 0.12.5",
  "pin-project",
  "rustls",
@@ -1010,9 +1011,9 @@ dependencies = [
 
 [[package]]
 name = "hyperdriver"
-version = "0.12.9"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e071d501ed8b2110a11ab655c9a171d6f15153769090f2131108fa0805086a6"
+checksum = "d5b4bed88c2dfa026d8b6e4e35a54c01d8dc8efe845722a9a67b084eeda7e80e"
 dependencies = [
  "bytes",
  "camino",
