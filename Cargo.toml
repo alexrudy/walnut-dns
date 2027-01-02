@@ -22,7 +22,7 @@ keywords = ["dns", "server", "async"]
 async-trait = "0.1"
 aws-lc-rs = { version = "1.12.3", default-features = false, features = ["prebuilt-nasm"] }
 axum = "0.8"
-bb8 = "0.8"
+bb8 = "0.9"
 bitflags = "2.4.1"
 bytes = "1"
 camino = "1"
